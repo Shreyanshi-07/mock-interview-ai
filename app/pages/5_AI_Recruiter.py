@@ -50,9 +50,9 @@ try:
     if past_interviews:
         latest = past_interviews[0]  # most recent (already sorted desc)
         default_role = latest.role or ""
-        default_overall = round(float(latest.overall_score or 5.0), 1)
-        default_technical = round(float(latest.avg_technical or 5.0), 1)
-        default_communication = round(float(latest.avg_communication or 5.0), 1)
+        default_overall = round(float(latest.overall_score if latest.overall_score is not None else 5.0), 1)
+        default_technical = round(float(latest.avg_technical if latest.avg_technical is not None else 5.0), 1)
+        default_communication = round(float(latest.avg_communication if latest.avg_communication is not None else 5.0), 1)
 
         # Derive aggregated strengths / weaknesses labels from all sessions
         _all_scores = {

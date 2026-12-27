@@ -5,6 +5,7 @@ import streamlit as st
 from app.database.connection import get_db
 from app.repository.star_repository import STARRepository
 from app.services.auth_service import AuthService
+from app.services.scoring_service import get_score_color
 from app.services.security_utils import escape_html
 from app.services.star_coach_service import STARCoachService
 
@@ -119,12 +120,11 @@ with tab_coach:
         st.markdown('<div class="section-header"><span>📊</span> STAR Dimension Scores</div>', unsafe_allow_html=True)
         s_col, t_col, a_col, r_col = st.columns(4)
 
-        def _get_color(score: int) -> str:
-            if score >= 8:
-                return "#10B981"
-            elif score >= 5:
-                return "#6366F1"
-            return "#EF4444"
+        def _get_component_color(score: float) -> str:
+            return get_score_color(score, scale=10, places=2)
+
+        def _get_overall_color(score: float) -> str:
+            return get_score_color(score, scale=10, places=0)
 
         components = [
             (s_col, "Situation", res.get("situation_score", 0)),
@@ -134,7 +134,7 @@ with tab_coach:
         ]
 
         for col, title, score in components:
-            c = _get_color(score)
+            c = _get_component_color(score)
             pct = score * 10
             with col:
                 st.markdown(f"""
@@ -150,7 +150,7 @@ with tab_coach:
         # ── Overall Score & Radial Chart Row ─────────────────────────────────
         chart_col1, chart_col2 = st.columns([1, 2])
         overall_score = res.get("overall_score", 0)
-        overall_color = _get_color(overall_score)
+        overall_color = _get_overall_color(overall_score)
 
         with chart_col1:
             st.markdown(f"""
@@ -201,7 +201,7 @@ with tab_coach:
 
         for idx, (s_title, s_fb, s_score) in enumerate(sections):
             col_target = fb_c1 if idx % 2 == 0 else fb_c2
-            sc = _get_color(s_score)
+            sc = _get_component_color(s_score)
             with col_target:
                 st.markdown(f"""
                 <div class="glass-card" style="border-left: 4px solid {sc};padding:18px;margin-bottom:12px;">
@@ -275,7 +275,7 @@ with tab_bank:
     else:
         st.markdown(f"**Total Stories Archived:** {len(saved_stories)}")
         for story in saved_stories:
-            score_color = "#10B981" if story.overall_score >= 8 else "#6366F1" if story.overall_score >= 6 else "#EF4444"
+            score_color = get_score_color(story.overall_score, scale=10, places=0)
             date_str = story.timestamp.strftime("%b %d, %Y")
 
             with st.expander(f"⭐ [{story.overall_score}/10] {story.question[:80]}... — ({date_str})"):

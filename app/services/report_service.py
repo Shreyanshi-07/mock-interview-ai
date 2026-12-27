@@ -19,9 +19,29 @@ from reportlab.platypus import (
     TableStyle,
 )
 
+from app.constants import SCORING_VERSION_5DIM, SCORING_VERSION_LEGACY_4DIM
 from app.services.chart_service import save_radar_chart
+from app.services.scoring_service import (
+    COLOR_GOOD,
+    COLOR_HOLD,
+    COLOR_LOW,
+    COLOR_STRONG,
+    compute_dimension_averages,
+    compute_overall_score,
+    get_hire_verdict,
+    get_score_color,
+    round_half_up,
+    validate_evaluation_dimensions,
+)
 from app.services.security_utils import escape_xml
 from app.services.skill_service import extract_skills
+
+_VERDICT_COLORS = {
+    "STRONG HIRE": COLOR_STRONG,
+    "HIRE": COLOR_GOOD,
+    "HOLD": COLOR_HOLD,
+    "NO HIRE": COLOR_LOW,
+}
 
 
 class NumberedCanvas(canvas.Canvas):
@@ -91,18 +111,10 @@ def make_section_header(title: str, styles) -> Table:
 
 
 def make_progress_bar(score: float) -> Table:
-    """Create an inline progress bar using a ReportLab Table with background colors."""
-    fill_width = max(0.1, min(10.0, score)) * 15
+    """Create an inline progress bar using a ReportLab Table with canonical colors."""
+    fill_width = max(0.1, min(10.0, float(score))) * 15
     empty_width = 150 - fill_width
-
-    if score >= 8.0:
-        fill_color = colors.HexColor("#10B981")  # Emerald
-    elif score >= 6.0:
-        fill_color = colors.HexColor("#6366F1")  # Indigo
-    elif score >= 4.0:
-        fill_color = colors.HexColor("#F59E0B")  # Amber
-    else:
-        fill_color = colors.HexColor("#EF4444")  # Red
+    fill_color = colors.HexColor(get_score_color(score, scale=10, places=2))
 
     bar_table = Table([["", ""]], colWidths=[fill_width, empty_width], rowHeights=[10])
     bar_table.setStyle(TableStyle([
@@ -120,23 +132,26 @@ def make_progress_bar(score: float) -> Table:
     return bar_table
 
 
-def make_score_badge(score: int, styles) -> Table:
-    """Create a colored pill badge containing the dimension score."""
-    if score >= 8:
+def make_score_badge(score: float, styles) -> Table:
+    """Create a colored pill badge containing the 2-decimal dimension score."""
+    color_hex = get_score_color(score, scale=10, places=2)
+    if color_hex == COLOR_STRONG:
         bg = colors.HexColor("#ECFDF5")
         fg = colors.HexColor("#065F46")
-    elif score >= 6:
+    elif color_hex == COLOR_GOOD:
         bg = colors.HexColor("#EEF2FF")
         fg = colors.HexColor("#3730A3")
-    elif score >= 4:
+    elif color_hex == COLOR_HOLD:
         bg = colors.HexColor("#FFFBEB")
         fg = colors.HexColor("#92400E")
     else:
         bg = colors.HexColor("#FEF2F2")
         fg = colors.HexColor("#991B1B")
 
+    display_val = f"{round_half_up(score, 2):.2f}"
+    style_key = display_val.replace(".", "_")
     badge_style = ParagraphStyle(
-        f"Badge_{score}",
+        f"Badge_{style_key}",
         parent=styles["Normal"],
         fontSize=9,
         leading=11,
@@ -144,7 +159,7 @@ def make_score_badge(score: int, styles) -> Table:
         textColor=fg,
         fontName="Helvetica-Bold"
     )
-    t = Table([[Paragraph(f"{score}/10", badge_style)]], colWidths=[45], rowHeights=[16])
+    t = Table([[Paragraph(f"{display_val}/10", badge_style)]], colWidths=[48], rowHeights=[16])
     t.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), bg),
         ("ALIGN", (0, 0), (-1, -1), "CENTER"),
@@ -186,50 +201,83 @@ def make_summary_card(title: str, items: list[str], color_hex: str, bg_hex: str,
 
 def generate_report(
     feedbacks: list[dict[str, Any]],
-    role: str
+    role: str,
+    *,
+    stored_overall_score: float | None = None,
+    stored_status: str | None = None,
+    scoring_version: str | None = None,
 ) -> io.BytesIO:
     """
     Generate a professional PDF interview report from a list of question feedbacks.
 
-    Args:
-        feedbacks: List of dictionaries containing interview evaluation data per question
-        role: Target interview role
-
-    Returns:
-        BytesIO buffer containing the generated PDF report
+    Uses ``app.services.scoring_service`` as the single source of truth for
+    dimension averages, overall score, verdict, and colors. Explicit legacy
+    4-dimension input requires ``scoring_version="v1_4dim"``.
+    Historical exports should pass ``stored_overall_score`` and ``stored_status``
+    so persisted scores and verdicts are preserved verbatim.
     """
+    if scoring_version not in (None, SCORING_VERSION_5DIM, SCORING_VERSION_LEGACY_4DIM):
+        raise ValueError(
+            f"Unsupported scoring_version: {scoring_version!r}. "
+            f"Expected {SCORING_VERSION_5DIM!r}, {SCORING_VERSION_LEGACY_4DIM!r}, or None."
+        )
+    allow_legacy_4_dim = scoring_version == SCORING_VERSION_LEGACY_4DIM
+
     # Normalize input: if a single dict is passed, wrap it in a list
     if isinstance(feedbacks, dict):
         feedbacks = [feedbacks]
 
-    # Calculate average scores
+    # Calculate canonical average scores
     total_questions = len(feedbacks)
     if total_questions > 0:
-        avg_technical = round(sum(f.get("technical_score", 0) for f in feedbacks) / total_questions, 1)
-        avg_communication = round(sum(f.get("communication_score", 0) for f in feedbacks) / total_questions, 1)
-        avg_problem_solving = round(sum(f.get("problem_solving", 0) for f in feedbacks) / total_questions, 1)
-        avg_confidence = round(sum(f.get("confidence", 0) for f in feedbacks) / total_questions, 1)
-        avg_relevance = round(sum(f.get("relevance_score", 0) for f in feedbacks) / total_questions, 1)
+        dim_avgs = compute_dimension_averages(
+            feedbacks,
+            allow_legacy_4_dim=allow_legacy_4_dim,
+        )
+        has_relevance = "relevance_score" in dim_avgs
+        avg_technical = float(dim_avgs["technical_score"])
+        avg_communication = float(dim_avgs["communication_score"])
+        avg_problem_solving = float(dim_avgs["problem_solving"])
+        avg_confidence = float(dim_avgs["confidence"])
+        avg_relevance: float | None = (
+            float(dim_avgs["relevance_score"]) if has_relevance else None
+        )
+        computed_overall = float(
+            compute_overall_score(
+                feedbacks,
+                allow_legacy_4_dim=allow_legacy_4_dim,
+            )
+        )
+        validated_feedbacks = [
+            validate_evaluation_dimensions(fb, allow_legacy_4_dim=allow_legacy_4_dim)
+            for fb in feedbacks
+        ]
     else:
-        avg_technical = avg_communication = avg_problem_solving = avg_confidence = avg_relevance = 0.0
+        has_relevance = not allow_legacy_4_dim
+        avg_technical = avg_communication = avg_problem_solving = avg_confidence = 0.0
+        avg_relevance = 0.0 if has_relevance else None
+        computed_overall = 0.0
+        validated_feedbacks = []
 
-    overall_score = round(
-        (avg_technical + avg_communication + avg_problem_solving + avg_confidence) / 4,
-        1
+    overall_score = (
+        float(round_half_up(stored_overall_score, 1))
+        if stored_overall_score is not None
+        else computed_overall
     )
-
-    if overall_score >= 8.5:
-        status = "STRONG HIRE"
-        status_color = "#10B981"  # Emerald
-    elif overall_score >= 6.5:
-        status = "HIRE"
-        status_color = "#6366F1"  # Indigo
-    elif overall_score >= 5.0:
-        status = "HOLD"
-        status_color = "#F59E0B"  # Amber
+    if stored_status is not None:
+        status = str(stored_status)
+        normalized_status = status.strip().upper()
+        if normalized_status in _VERDICT_COLORS:
+            status_color = _VERDICT_COLORS[normalized_status]
+            verdict_for_readiness: str | None = normalized_status
+        else:
+            status_color = "#64748B"
+            verdict_for_readiness = None
     else:
-        status = "NO HIRE"
-        status_color = "#EF4444"  # Red
+        status = get_hire_verdict(overall_score)
+        status_color = get_score_color(overall_score, scale=10, places=1)
+        verdict_for_readiness = status
+    safe_status = escape_xml(status)
 
     # Aggregated feedback components
     all_strengths = []
@@ -333,8 +381,8 @@ def generate_report(
     # Cover Score Card Table
     score_card_data = [
         [
-            Paragraph(f"<para align=center><font size=32 color='#0F172A'><b>{overall_score}</b></font><font size=14 color='#64748B'>/10</font><br/><font size=9 color='#64748B'><b>OVERALL SCORE</b></font></para>", styles["Normal"]),
-            Paragraph(f"<para align=center><font size=18 color='{status_color}'><b>{status}</b></font><br/><font size=9 color='#64748B'><b>RECOMMENDATION STATUS</b></font></para>", styles["Normal"])
+            Paragraph(f"<para align=center><font size=32 color='#0F172A'><b>{overall_score:.1f}</b></font><font size=14 color='#64748B'>/10</font><br/><font size=9 color='#64748B'><b>OVERALL SCORE</b></font></para>", styles["Normal"]),
+            Paragraph(f"<para align=center><font size=18 color='{status_color}'><b>{safe_status}</b></font><br/><font size=9 color='#64748B'><b>RECOMMENDATION STATUS</b></font></para>", styles["Normal"])
         ]
     ]
     score_card_table = Table(score_card_data, colWidths=[260, 260])
@@ -366,7 +414,7 @@ def generate_report(
         f"<b>{safe_role}</b> position. The interview consisted of <b>{total_questions}</b> questions covering core "
         f"technical aspects, problem-solving skills, and clarity of explanation. "
         f"Based on the AI evaluation of response accuracy and communication parameters, the candidate achieved "
-        f"an overall score of <b>{overall_score}/10</b>, placing them in the <b>{escape_xml(status)}</b> tier."
+        f"an overall score of <b>{overall_score:.1f}/10</b>, placing them in the <b>{safe_status}</b> tier."
     )
     elements.append(Paragraph(exec_summary_text, body_style))
     elements.append(Spacer(1, 15))
@@ -393,30 +441,34 @@ def generate_report(
     elements.append(Spacer(1, 10))
 
     # Save radar chart
-    avg_feedback = {
+    avg_feedback: dict[str, Any] = {
         "technical_score": avg_technical,
         "communication_score": avg_communication,
         "problem_solving": avg_problem_solving,
-        "confidence": avg_confidence
+        "confidence": avg_confidence,
     }
-    chart_buffer = save_radar_chart(avg_feedback)
+    if has_relevance and avg_relevance is not None:
+        avg_feedback["relevance_score"] = avg_relevance
+    chart_buffer = save_radar_chart(avg_feedback, allow_legacy_4_dim=allow_legacy_4_dim)
     chart_image = Image(chart_buffer, width=220, height=220)
     chart_image.hAlign = "CENTER"
 
     # Progress bars list
     bar_elements = [Spacer(1, 20)]
-    dims_data = [
+    dims_data: list[tuple[str, float]] = [
         ("Technical Knowledge", avg_technical),
         ("Communication", avg_communication),
         ("Problem Solving", avg_problem_solving),
         ("Confidence", avg_confidence),
-        ("Relevance Focus", avg_relevance),
     ]
+    if has_relevance and avg_relevance is not None:
+        dims_data.append(("Relevance Focus", avg_relevance))
     for label, val in dims_data:
+        val_display = f"{round_half_up(val, 2):.2f}/10"
         bar_elements.append(Paragraph(f"<b>{label}</b>", ParagraphStyle("DimLabel", parent=styles["Normal"], fontSize=9.5, leading=12, textColor=colors.HexColor("#1E293B"))))
         bar_elements.append(Spacer(1, 4))
         p_bar = make_progress_bar(val)
-        bar_row = Table([[p_bar, Paragraph(f"<b>{val}/10</b>", ParagraphStyle("DimVal", parent=styles["Normal"], fontSize=9.5, leading=12, textColor=colors.HexColor("#1E293B")))]], colWidths=[160, 50])
+        bar_row = Table([[p_bar, Paragraph(f"<b>{val_display}</b>", ParagraphStyle("DimVal", parent=styles["Normal"], fontSize=9.5, leading=12, textColor=colors.HexColor("#1E293B")))]], colWidths=[160, 55])
         bar_row.setStyle(TableStyle([
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
             ("LEFTPADDING", (0, 0), (-1, -1), 0),
@@ -425,6 +477,14 @@ def generate_report(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
         ]))
         bar_elements.append(bar_row)
+        bar_elements.append(Spacer(1, 10))
+    if not has_relevance:
+        bar_elements.append(
+            Paragraph(
+                "<b>Relevance Focus:</b> N/A (Legacy 4-dim)",
+                ParagraphStyle("DimLegacyNote", parent=styles["Normal"], fontSize=9, leading=12, textColor=colors.HexColor("#64748B")),
+            )
+        )
         bar_elements.append(Spacer(1, 10))
 
     analytics_layout = Table([[chart_image, bar_elements]], colWidths=[240, 280])
@@ -477,21 +537,36 @@ def generate_report(
         q_elements.append(Spacer(1, 10))
 
         # Dimension scores grid
-        score_cells = [
-            [
-                Paragraph("<b>Technical</b>", ParagraphStyle("DimSLabel", parent=styles["Normal"], fontSize=8, leading=9, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER)),
-                Paragraph("<b>Communication</b>", ParagraphStyle("DimSLabel", parent=styles["Normal"], fontSize=8, leading=9, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER)),
-                Paragraph("<b>Problem Solving</b>", ParagraphStyle("DimSLabel", parent=styles["Normal"], fontSize=8, leading=9, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER)),
-                Paragraph("<b>Confidence</b>", ParagraphStyle("DimSLabel", parent=styles["Normal"], fontSize=8, leading=9, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER))
-            ],
-            [
-                make_score_badge(fb.get("technical_score", 0), styles),
-                make_score_badge(fb.get("communication_score", 0), styles),
-                make_score_badge(fb.get("problem_solving", 0), styles),
-                make_score_badge(fb.get("confidence", 0), styles)
-            ]
+        v_fb = validated_feedbacks[idx]
+        dim_label_style = ParagraphStyle(
+            "DimSLabel",
+            parent=styles["Normal"],
+            fontSize=8,
+            leading=9,
+            textColor=colors.HexColor("#64748B"),
+            alignment=TA_CENTER,
+        )
+        grid_headers = [
+            Paragraph("<b>Technical</b>", dim_label_style),
+            Paragraph("<b>Communication</b>", dim_label_style),
+            Paragraph("<b>Problem Solving</b>", dim_label_style),
+            Paragraph("<b>Confidence</b>", dim_label_style),
         ]
-        score_grid = Table(score_cells, colWidths=[121, 121, 121, 121])
+        grid_badges = [
+            make_score_badge(float(v_fb["technical_score"]), styles),
+            make_score_badge(float(v_fb["communication_score"]), styles),
+            make_score_badge(float(v_fb["problem_solving"]), styles),
+            make_score_badge(float(v_fb["confidence"]), styles),
+        ]
+        if has_relevance:
+            grid_headers.append(Paragraph("<b>Relevance</b>", dim_label_style))
+            grid_badges.append(make_score_badge(float(v_fb["relevance_score"]), styles))
+            col_widths = [97, 97, 97, 97, 97]
+        else:
+            col_widths = [121, 121, 121, 121]
+
+        score_cells = [grid_headers, grid_badges]
+        score_grid = Table(score_cells, colWidths=col_widths)
         score_grid.setStyle(TableStyle([
             ("ALIGN", (0, 0), (-1, -1), "CENTER"),
             ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -500,6 +575,13 @@ def generate_report(
             ("BOTTOMPADDING", (0, 1), (-1, -1), 0),
         ]))
         q_elements.append(score_grid)
+        if not has_relevance:
+            q_elements.append(
+                Paragraph(
+                    "<i>Relevance: N/A (Legacy 4-dim)</i>",
+                    ParagraphStyle("QRelLegacy", parent=styles["Normal"], fontSize=8, leading=10, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER),
+                )
+            )
         q_elements.append(Spacer(1, 10))
 
         # AI Evaluation text
@@ -607,27 +689,33 @@ def generate_report(
     elements.append(skills_table)
     elements.append(Spacer(1, 20))
 
-    # Readiness Assessment card
-    if overall_score >= 8.5:
+    # Readiness Assessment card (follows authoritative stored_status when provided,
+    # or canonical 8.0 / 6.0 / 4.0 verdict thresholds for newly calculated reports)
+    if verdict_for_readiness == "STRONG HIRE":
         readiness_badge = "HIGHLY PREPARED"
         readiness_color = "#065F46"
         readiness_bg = "#E6F4EA"
         readiness_text = "The candidate is highly prepared for senior technical roles, exhibiting strong architectural depth, robust logic, and excellent explanation structure."
-    elif overall_score >= 6.5:
+    elif verdict_for_readiness == "HIRE":
         readiness_badge = "PREPARED"
         readiness_color = "#3730A3"
         readiness_bg = "#EEF2FF"
         readiness_text = "The candidate is prepared for standard mid-level roles. They have solid foundations but would benefit from brushing up on advanced system patterns or specific edge cases."
-    elif overall_score >= 5.0:
+    elif verdict_for_readiness == "HOLD":
         readiness_badge = "DEVELOPING"
         readiness_color = "#92400E"
         readiness_bg = "#FFFBEB"
         readiness_text = "The candidate is currently developing key technical competencies. They show aptitude but require guided mentorship or practice before being fully ready for production deployments."
-    else:
+    elif verdict_for_readiness == "NO HIRE":
         readiness_badge = "NEEDS PRACTICE"
         readiness_color = "#991B1B"
         readiness_bg = "#FCE8E6"
         readiness_text = "Significant gaps in technical accuracy or communication were identified. The candidate is recommended to follow a structured practice path before re-evaluating."
+    else:
+        readiness_badge = safe_status
+        readiness_color = "#475569"
+        readiness_bg = "#F1F5F9"
+        readiness_text = "Historical recommendation status preserved from persisted evaluation record."
 
     readiness_content = [
         Paragraph(f"<font size=8.5 color='{readiness_color}'><b>READINESS STATUS: &nbsp; {readiness_badge}</b></font>", styles["Normal"]),
@@ -653,12 +741,14 @@ def generate_report(
     elements.append(Spacer(1, 12))
 
     # Find lowest dimension
-    dims_scores = [
+    dims_scores: list[tuple[str, float]] = [
         ("Technical Knowledge", avg_technical),
         ("Communication", avg_communication),
         ("Problem Solving", avg_problem_solving),
         ("Confidence", avg_confidence),
     ]
+    if has_relevance and avg_relevance is not None:
+        dims_scores.append(("Relevance Focus", avg_relevance))
     min_dim, min_val = min(dims_scores, key=lambda x: x[1])
 
     coaching_tips = {
@@ -681,13 +771,18 @@ def generate_report(
             "rec": "Answer questions assertively. Avoid overly apologetic preambles or statements that undermine your expertise.",
             "topics": ["Assertive Professional Vocabulary", "Handling Unfamiliar Technical Questions", "Mock Interview Stress Tolerance"],
             "practice": "Practice mock interviews under strict timed conditions to build muscle memory and confidence."
+        },
+        "Relevance Focus": {
+            "rec": "Anchor every response directly to the exact question asked before expanding into adjacent architectural details.",
+            "topics": ["Active Prompt Deconstruction", "Direct-Answer-First Framing", "Managing Scope in Technical Explanations"],
+            "practice": "Practice summarizing your direct answer in one headline sentence within the first 10 seconds before diving into supporting details."
         }
     }
 
     tips = coaching_tips[min_dim]
 
     coaching_content = []
-    coaching_content.append(Paragraph(f"<b>Key Area Focus: {min_dim}</b> (Average Score: {min_val}/10)", ParagraphStyle("CoachTitle", parent=styles["Normal"], fontSize=11, leading=14, textColor=colors.HexColor("#0F172A"), fontName="Helvetica-Bold")))
+    coaching_content.append(Paragraph(f"<b>Key Area Focus: {min_dim}</b> (Average Score: {round_half_up(min_val, 2):.2f}/10)", ParagraphStyle("CoachTitle", parent=styles["Normal"], fontSize=11, leading=14, textColor=colors.HexColor("#0F172A"), fontName="Helvetica-Bold")))
     coaching_content.append(Spacer(1, 6))
     coaching_content.append(Paragraph(f"<b>Strategic Recommendation:</b> {tips['rec']}", body_style))
     coaching_content.append(Spacer(1, 10))

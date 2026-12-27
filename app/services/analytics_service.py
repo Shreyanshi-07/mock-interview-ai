@@ -6,12 +6,27 @@ import json
 from datetime import datetime, timedelta
 from typing import Any
 
+from app.constants import SCORING_VERSION_LEGACY_4DIM
 from app.database.models import (
     Interview,
     JobMatchAnalysis,
     ResumeAnalysis,
     STAREvaluation,
 )
+from app.services.scoring_service import round_half_up
+
+
+def _round1(value: float) -> float:
+    return float(round_half_up(value, 1))
+
+
+def _round_int(value: float) -> int:
+    return int(round_half_up(value, 0))
+
+
+def _has_relevance_dimension(interview: Interview) -> bool:
+    """Exclude only explicitly tagged v1_4dim records; include v2_5dim and NULL-version rows."""
+    return getattr(interview, "scoring_version", None) != SCORING_VERSION_LEGACY_4DIM
 
 
 class AnalyticsService:
@@ -34,7 +49,7 @@ class AnalyticsService:
         scores = [i.overall_score for i in interviews]
         return {
             "total_completed": total,
-            "avg_score": round(sum(scores) / total, 1),
+            "avg_score": _round1(sum(scores) / total),
             "highest_score": max(scores),
             "lowest_score": min(scores),
         }
@@ -54,12 +69,19 @@ class AnalyticsService:
                 "Relevance": 0.0
             }
 
+        rel_interviews = [i for i in interviews if _has_relevance_dimension(i)]
+        avg_relevance = (
+            _round1(sum(i.avg_relevance for i in rel_interviews) / len(rel_interviews))
+            if rel_interviews
+            else 0.0
+        )
+
         return {
-            "Technical": round(sum(i.avg_technical for i in interviews) / total, 1),
-            "Communication": round(sum(i.avg_communication for i in interviews) / total, 1),
-            "Problem Solving": round(sum(i.avg_problem_solving for i in interviews) / total, 1),
-            "Confidence": round(sum(i.avg_confidence for i in interviews) / total, 1),
-            "Relevance": round(sum(i.avg_relevance for i in interviews) / total, 1)
+            "Technical": _round1(sum(i.avg_technical for i in interviews) / total),
+            "Communication": _round1(sum(i.avg_communication for i in interviews) / total),
+            "Problem Solving": _round1(sum(i.avg_problem_solving for i in interviews) / total),
+            "Confidence": _round1(sum(i.avg_confidence for i in interviews) / total),
+            "Relevance": avg_relevance,
         }
 
     @staticmethod
@@ -75,8 +97,13 @@ class AnalyticsService:
 
         sorted_interviews = sorted(interviews, key=lambda x: x.timestamp)
         averages = AnalyticsService.get_competency_averages(interviews)
-        strongest = max(averages, key=averages.get)
-        weakest = min(averages, key=averages.get)
+        comparable_averages = (
+            averages
+            if any(_has_relevance_dimension(i) for i in interviews)
+            else {k: v for k, v in averages.items() if k != "Relevance"}
+        )
+        strongest = max(comparable_averages, key=comparable_averages.get)
+        weakest = min(comparable_averages, key=comparable_averages.get)
 
         most_improved = "Needs multiple sessions"
         max_growth = 0.0
@@ -90,8 +117,9 @@ class AnalyticsService:
                 ("Communication", first.avg_communication, last.avg_communication),
                 ("Problem Solving", first.avg_problem_solving, last.avg_problem_solving),
                 ("Confidence", first.avg_confidence, last.avg_confidence),
-                ("Relevance", first.avg_relevance, last.avg_relevance),
             ]
+            if _has_relevance_dimension(first) and _has_relevance_dimension(last):
+                competencies.append(("Relevance", first.avg_relevance, last.avg_relevance))
 
             improvements = {}
             for name, start_val, end_val in competencies:
@@ -100,7 +128,7 @@ class AnalyticsService:
             best_comp = max(improvements, key=improvements.get)
             if improvements[best_comp] > 0:
                 most_improved = best_comp
-                max_growth = round(improvements[best_comp], 1)
+                max_growth = _round1(improvements[best_comp])
             else:
                 most_improved = "None (stable performance)"
                 max_growth = 0.0
@@ -120,7 +148,7 @@ class AnalyticsService:
 
         newest = sorted(interviews, key=lambda x: x.timestamp, reverse=True)[:3]
         recent_avg = sum(i.overall_score for i in newest) / len(newest)
-        readiness_pct = int(recent_avg * 10)
+        readiness_pct = _round_int(recent_avg * 10)
 
         if readiness_pct >= 85:
             tier = "High Readiness (Senior Role)"
@@ -158,9 +186,9 @@ class AnalyticsService:
         Calculate composite Interview Readiness Score (0 to 100) and 30-day delta.
         Formula:
           - If 0 interviews: Returns insufficient data status.
-          - Technical Mock Interviews (recent 5 or 30 days): 60% weight (scaled to 100).
-          - Behavioral STAR Evaluations: 20% weight (if available; reallocated to Technical if empty).
-          - ATS Resume & Job Match: 20% weight (if available; reallocated to Technical if empty).
+          - All three available: Technical 60%, Behavioral STAR 20%, Career 20%.
+          - Technical + one secondary component: Technical 75%, secondary 25%.
+          - Technical only: Technical 100%.
         """
         star_evals = star_evals or []
         job_matches = job_matches or []
@@ -199,15 +227,19 @@ class AnalyticsService:
 
         # Weighted calculation
         if star_score_100 is not None and career_score_100 is not None:
+            weights = {"technical": 0.60, "star": 0.20, "career": 0.20}
             composite = (0.60 * tech_score_100) + (0.20 * star_score_100) + (0.20 * career_score_100)
         elif star_score_100 is not None:
+            weights = {"technical": 0.75, "star": 0.25, "career": 0.0}
             composite = (0.75 * tech_score_100) + (0.25 * star_score_100)
         elif career_score_100 is not None:
+            weights = {"technical": 0.75, "star": 0.0, "career": 0.25}
             composite = (0.75 * tech_score_100) + (0.25 * career_score_100)
         else:
+            weights = {"technical": 1.0, "star": 0.0, "career": 0.0}
             composite = tech_score_100
 
-        final_score = int(round(max(0, min(100, composite))))
+        final_score = _round_int(max(0, min(100, composite)))
 
         # Calculate 30-day delta
         now = datetime.utcnow()
@@ -222,13 +254,13 @@ class AnalyticsService:
         if prior_period_interviews and current_period_interviews:
             curr_avg = (sum(i.overall_score for i in current_period_interviews) / len(current_period_interviews)) * 10.0
             prior_avg = (sum(i.overall_score for i in prior_period_interviews) / len(prior_period_interviews)) * 10.0
-            diff = int(round(curr_avg - prior_avg))
+            diff = _round_int(curr_avg - prior_avg)
             delta_val = diff
             delta_label = f"{'+' if diff >= 0 else ''}{diff}% vs prior 30 days"
         elif len(sorted_interviews) >= 2:
             first_score = sorted_interviews[-1].overall_score * 10.0
             latest_score = sorted_interviews[0].overall_score * 10.0
-            diff = int(round(latest_score - first_score))
+            diff = _round_int(latest_score - first_score)
             delta_val = diff
             delta_label = f"{'+' if diff >= 0 else ''}{diff}% since first session"
 
@@ -248,9 +280,10 @@ class AnalyticsService:
             "delta": delta_val,
             "delta_label": delta_label,
             "tier": tier,
-            "technical_component": round(tech_score_100, 1),
-            "star_component": round(star_score_100, 1) if star_score_100 is not None else None,
-            "career_component": round(career_score_100, 1) if career_score_100 is not None else None,
+            "weights": weights,
+            "technical_component": _round1(tech_score_100),
+            "star_component": _round1(star_score_100) if star_score_100 is not None else None,
+            "career_component": _round1(career_score_100) if career_score_100 is not None else None,
         }
 
     # ── 4. Competency Scorecard ────────────────────────────────────────────────
@@ -305,8 +338,20 @@ class AnalyticsService:
         ]
 
         for label, attr, rubric in dimensions:
-            current_val = int(round(getattr(latest, attr) * 10))
-            prev_val = int(round(getattr(prev, attr) * 10)) if prev else None
+            if attr == "avg_relevance":
+                dim_interviews = [i for i in sorted_interviews if _has_relevance_dimension(i)]
+                if not dim_interviews:
+                    continue
+                dim_latest = dim_interviews[0]
+                dim_prev = dim_interviews[1] if len(dim_interviews) > 1 else None
+                eval_count = len(dim_interviews)
+            else:
+                dim_latest = latest
+                dim_prev = prev
+                eval_count = total_evals
+
+            current_val = _round_int(getattr(dim_latest, attr) * 10)
+            prev_val = _round_int(getattr(dim_prev, attr) * 10) if dim_prev else None
 
             trend_str = "First evaluation"
             if prev_val is not None:
@@ -323,7 +368,7 @@ class AnalyticsService:
                 "score": current_val,
                 "previous_score": prev_val,
                 "trend": trend_str,
-                "eval_count": total_evals,
+                "eval_count": eval_count,
                 "interpretation": interpretation
             }
 
@@ -332,8 +377,8 @@ class AnalyticsService:
             star_latest = sorted_stars[0]
             star_prev = sorted_stars[1] if len(sorted_stars) > 1 else None
 
-            curr_star = int(round(star_latest.overall_score * 10))
-            prev_star = int(round(star_prev.overall_score * 10)) if star_prev else None
+            curr_star = _round_int(star_latest.overall_score * 10)
+            prev_star = _round_int(star_prev.overall_score * 10) if star_prev else None
 
             trend_star = "First evaluation"
             if prev_star is not None:
@@ -379,12 +424,16 @@ class AnalyticsService:
         for item in sorted_data:
             time_series.append({
                 "Date": item.timestamp.strftime("%b %d, %Y %H:%M"),
-                "Overall": round(item.overall_score * 10.0, 1),
-                "Technical": round(item.avg_technical * 10.0, 1),
-                "Communication": round(item.avg_communication * 10.0, 1),
-                "Problem Solving": round(item.avg_problem_solving * 10.0, 1),
-                "Confidence": round(item.avg_confidence * 10.0, 1),
-                "Relevance": round(item.avg_relevance * 10.0, 1),
+                "Overall": _round1(item.overall_score * 10.0),
+                "Technical": _round1(item.avg_technical * 10.0),
+                "Communication": _round1(item.avg_communication * 10.0),
+                "Problem Solving": _round1(item.avg_problem_solving * 10.0),
+                "Confidence": _round1(item.avg_confidence * 10.0),
+                "Relevance": (
+                    _round1(item.avg_relevance * 10.0)
+                    if _has_relevance_dimension(item)
+                    else None
+                ),
                 "Role": item.role,
                 "Difficulty": item.difficulty
             })
@@ -489,7 +538,7 @@ class AnalyticsService:
                 s for s in star_evals if getattr(s, "overall_score", None) is not None
             ]
             if scored_stars:
-                avg_star = round(sum(s.overall_score for s in scored_stars) / len(scored_stars), 1)
+                avg_star = _round1(sum(s.overall_score for s in scored_stars) / len(scored_stars))
                 why_msg = (
                     f"You have saved {star_count} behavioral STAR {story_word} "
                     f"(avg {avg_star}/10), but have not completed a technical mock interview yet."
@@ -609,11 +658,11 @@ class AnalyticsService:
 
         return {
             "count": total,
-            "avg_score": round(avg_overall, 1),
-            "avg_situation": round(avg_s, 1),
-            "avg_task": round(avg_t, 1),
-            "avg_action": round(avg_a, 1),
-            "avg_result": round(avg_r, 1),
+            "avg_score": _round1(avg_overall),
+            "avg_situation": _round1(avg_s),
+            "avg_task": _round1(avg_t),
+            "avg_action": _round1(avg_a),
+            "avg_result": _round1(avg_r),
             "strongest": max(comps, key=comps.get),
             "weakest": min(comps, key=comps.get)
         }

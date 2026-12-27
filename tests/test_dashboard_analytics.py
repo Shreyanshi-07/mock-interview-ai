@@ -395,3 +395,108 @@ def test_dashboard_multi_user_isolation(db_session, test_users):
     assert u1_readiness["score"] == 100
     assert u2_readiness["score"] == 20
     assert u1_readiness["score"] != u2_readiness["score"]
+
+
+def test_analytics_excludes_v1_4dim_from_relevance_but_includes_null_and_genuine_zero():
+    """Exclude only explicit v1_4dim rows from Relevance metrics; keep NULL and genuine v2 zero."""
+    now = datetime.utcnow()
+    legacy_4dim = Interview(
+        session_id="legacy-v1",
+        user_id=1,
+        timestamp=now - timedelta(days=3),
+        role="SWE",
+        difficulty="Mid",
+        overall_score=7.0,
+        recommendation_status="HIRE",
+        avg_technical=8.0,
+        avg_communication=8.0,
+        avg_problem_solving=8.0,
+        avg_confidence=8.0,
+        avg_relevance=0.0,  # Absent legacy relevance; must be excluded
+        scoring_version="v1_4dim",
+    )
+    unversioned = Interview(
+        session_id="unversioned-null",
+        user_id=1,
+        timestamp=now - timedelta(days=2),
+        role="SWE",
+        difficulty="Mid",
+        overall_score=6.0,
+        recommendation_status="HIRE",
+        avg_technical=6.0,
+        avg_communication=6.0,
+        avg_problem_solving=6.0,
+        avg_confidence=6.0,
+        avg_relevance=8.0,  # NULL version: keep stored value
+        scoring_version=None,
+    )
+    v2_zero = Interview(
+        session_id="v2-genuine-zero",
+        user_id=1,
+        timestamp=now - timedelta(days=1),
+        role="SWE",
+        difficulty="Mid",
+        overall_score=4.8,
+        recommendation_status="HOLD",
+        avg_technical=6.0,
+        avg_communication=6.0,
+        avg_problem_solving=6.0,
+        avg_confidence=6.0,
+        avg_relevance=0.0,  # Genuine v2_5dim zero: MUST be included
+        scoring_version="v2_5dim",
+    )
+
+    avgs = AnalyticsService.get_competency_averages([legacy_4dim, unversioned, v2_zero])
+    # (8.0 + 0.0) / 2 = 4.0 (NOT (0.0 + 8.0 + 0.0) / 3 = 2.7)
+    assert avgs["Relevance"] == 4.0
+
+    # Scorecard uses only the 2 non-v1_4dim records for Answer Relevance
+    scorecard = AnalyticsService.get_competency_scorecard([legacy_4dim, unversioned, v2_zero])
+    assert scorecard["Answer Relevance"]["score"] == 0
+    assert scorecard["Answer Relevance"]["previous_score"] == 80
+    assert scorecard["Answer Relevance"]["eval_count"] == 2
+
+    # All-legacy dataset omits Answer Relevance from scorecard and sets Relevance=None in trends
+    legacy_card = AnalyticsService.get_competency_scorecard([legacy_4dim])
+    assert "Answer Relevance" not in legacy_card
+    trends = AnalyticsService.get_longitudinal_trends([legacy_4dim, unversioned, v2_zero])
+    assert trends[0]["Relevance"] is None
+    assert trends[1]["Relevance"] == 80.0
+    assert trends[2]["Relevance"] == 0.0
+
+
+def test_readiness_dynamic_weights_and_round_half_up():
+    """Readiness returns accurate dynamic weights matching its formula and uses ROUND_HALF_UP."""
+    now = datetime.utcnow()
+    i1 = Interview(
+        session_id="w1",
+        user_id=1,
+        timestamp=now,
+        role="SWE",
+        difficulty="Mid",
+        overall_score=6.75,  # 6.75 * 10 = 67.5 -> 68
+        recommendation_status="HIRE",
+        avg_technical=7.0,
+        avg_communication=7.0,
+        avg_problem_solving=7.0,
+        avg_confidence=6.0,
+        avg_relevance=6.75,
+        scoring_version="v2_5dim",
+    )
+    res_only_tech = AnalyticsService.get_overall_interview_readiness([i1])
+    assert res_only_tech["score"] == 68
+    assert res_only_tech["weights"] == {"technical": 1.0, "star": 0.0, "career": 0.0}
+
+    star = STAREvaluation(
+        user_id=1,
+        timestamp=now,
+        question="Q",
+        candidate_answer="A",
+        situation_score=8.0,
+        task_score=8.0,
+        action_score=8.0,
+        result_score=8.0,
+        overall_score=8,
+    )
+    res_tech_star = AnalyticsService.get_overall_interview_readiness([i1], star_evals=[star])
+    assert res_tech_star["weights"] == {"technical": 0.75, "star": 0.25, "career": 0.0}

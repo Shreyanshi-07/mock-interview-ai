@@ -29,6 +29,7 @@ from app.services.scoring_service import (
     compute_dimension_averages,
     compute_overall_score,
     get_hire_verdict,
+    get_score_color,
 )
 from app.services.security_utils import escape_html
 from app.services.skill_service import extract_skills
@@ -290,21 +291,9 @@ for key, default in INIT_DEFAULTS.items():
 
 # ── Helper Functions ─────────────────────────────────────────────────────────
 
-def get_score_color(score: int) -> str:
-    """Return a gradient-appropriate color for a given score 0-10."""
-    if score >= 8:
-        return "#10B981"
-    elif score >= 6:
-        return "#6366F1"
-    elif score >= 4:
-        return "#F59E0B"
-    else:
-        return "#EF4444"
-
-
-def render_score_card(label: str, score: int):
+def render_score_card(label: str, score: float):
     """Render a single glassmorphism score card with animated bar."""
-    color = get_score_color(score)
+    color = get_score_color(score, scale=10, places=2)
     pct = score * 10
     st.markdown(
         f'<div class="score-card">'
@@ -533,7 +522,7 @@ else:
             ]
             bars_html = ""
             for dim_label, dim_score in dims:
-                color = get_score_color(int(dim_score))
+                color = get_score_color(dim_score, scale=10, places=2)
                 pct = dim_score * 10
                 bars_html += (
                     f'<div style="margin-bottom:12px;">'
@@ -583,7 +572,13 @@ else:
         pdf_col1, pdf_col2 = st.columns([1, 1])
         with pdf_col1:
             try:
-                pdf_buffer = generate_report(evaluated_feedbacks, role)
+                pdf_buffer = generate_report(
+                    evaluated_feedbacks,
+                    role,
+                    stored_overall_score=final_stats["avg_score"],
+                    stored_status=final_stats["status"],
+                    scoring_version=SCORING_VERSION_5DIM,
+                )
                 st.download_button(
                     label="📥 Download Executive Assessment Report (PDF)",
                     data=pdf_buffer.getvalue(),

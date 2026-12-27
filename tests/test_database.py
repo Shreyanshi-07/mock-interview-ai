@@ -299,9 +299,9 @@ def test_analytics_computations(db_session, test_user):
     assert metrics["most_improved"] == "Problem Solving"
     assert metrics["growth_rate"] == 5.0
 
-    # Readiness Assessment
+    # Readiness Assessment: (5.0 + 8.5)/2 = 6.75 -> 67.5 -> ROUND_HALF_UP = 68
     readiness = AnalyticsService.get_readiness_assessment(interviews)
-    assert readiness["percentage"] == 67
+    assert readiness["percentage"] == 68
     assert readiness["tier"] == "Moderate Readiness (Junior Role)"
 
 

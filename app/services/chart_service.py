@@ -5,26 +5,53 @@ import numpy as np
 import plotly.graph_objects as go
 from matplotlib.figure import Figure
 
+from app.services.scoring_service import (
+    compute_dimension_averages,
+    validate_evaluation_dimensions,
+)
+
+_FIVE_DIMENSIONS = (
+    ("Technical", "technical_score", "#6366F1"),
+    ("Communication", "communication_score", "#10B981"),
+    ("Problem Solving", "problem_solving", "#F59E0B"),
+    ("Confidence", "confidence", "#F43F5E"),
+    ("Relevance", "relevance_score", "#38BDF8"),
+)
+
+_FOUR_DIMENSIONS = _FIVE_DIMENSIONS[:4]
+
+
+def _resolve_chart_dimensions(
+    feedback: dict[str, Any],
+    *,
+    allow_legacy_4_dim: bool = False,
+) -> tuple[tuple[tuple[str, str, str], ...], list[float]]:
+    """Validate feedback and return dimension metadata plus canonical 2-dp float scores."""
+    validated = validate_evaluation_dimensions(
+        feedback,
+        allow_legacy_4_dim=allow_legacy_4_dim,
+    )
+    dimensions = _FIVE_DIMENSIONS if "relevance_score" in validated else _FOUR_DIMENSIONS
+    scores = [float(validated[key]) for _, key, _ in dimensions]
+    return dimensions, scores
+
+
 # ---------------------------------------------------------------------------
-# Matplotlib-based charts (used by PDF report service – DO NOT MODIFY)
+# Matplotlib-based charts (used by PDF report service)
 # ---------------------------------------------------------------------------
 
 def create_radar_chart(
-    feedback: dict[str, Any]
+    feedback: dict[str, Any],
+    *,
+    allow_legacy_4_dim: bool = False,
 ) -> Figure:
-    labels = [
-        "Technical",
-        "Communication",
-        "Problem Solving",
-        "Confidence"
-    ]
-    scores = [
-        feedback["technical_score"],
-        feedback["communication_score"],
-        feedback["problem_solving"],
-        feedback["confidence"]
-    ]
-    scores += scores[:1]
+    """Create a Matplotlib radar chart for 5-dim (or explicit legacy 4-dim) scores."""
+    dimensions, scores = _resolve_chart_dimensions(
+        feedback,
+        allow_legacy_4_dim=allow_legacy_4_dim,
+    )
+    labels = [name for name, _, _ in dimensions]
+    scores = scores + scores[:1]
     angles = np.linspace(
         0,
         2 * np.pi,
@@ -58,9 +85,11 @@ def create_radar_chart(
 
 
 def save_radar_chart(
-    feedback: dict[str, Any]
+    feedback: dict[str, Any],
+    *,
+    allow_legacy_4_dim: bool = False,
 ) -> io.BytesIO:
-    fig = create_radar_chart(feedback)
+    fig = create_radar_chart(feedback, allow_legacy_4_dim=allow_legacy_4_dim)
     buffer = io.BytesIO()
     fig.savefig(buffer, format="png", bbox_inches="tight")
     buffer.seek(0)
@@ -80,40 +109,22 @@ _WHITE = "#FFFFFF"
 _WHITE_DIM = "rgba(255, 255, 255, 0.65)"
 
 
-def create_plotly_radar_chart(feedback: dict[str, Any]) -> go.Figure:
+def create_plotly_radar_chart(
+    feedback: dict[str, Any],
+    *,
+    allow_legacy_4_dim: bool = False,
+) -> go.Figure:
     """Create a dark-themed interactive Plotly radar chart.
 
-    Renders the four interview dimensions (Technical, Communication,
-    Problem Solving, Confidence) as a filled spider/radar chart with an
-    indigo accent on a dark background.  Designed to be displayed inside
-    a Streamlit app via ``st.plotly_chart``.
-
-    Parameters
-    ----------
-    feedback : Dict[str, Any]
-        A dictionary containing at minimum the keys
-        ``technical_score``, ``communication_score``,
-        ``problem_solving``, and ``confidence`` with numeric values
-        (0-10 scale).
-
-    Returns
-    -------
-    go.Figure
-        A Plotly Figure object ready for rendering.
+    Renders all five canonical interview dimensions (Technical, Communication,
+    Problem Solving, Confidence, Relevance) by default, or four dimensions only
+    when ``allow_legacy_4_dim=True`` and ``relevance_score`` is absent.
     """
-
-    categories = [
-        "Technical",
-        "Communication",
-        "Problem Solving",
-        "Confidence",
-    ]
-    scores = [
-        feedback["technical_score"],
-        feedback["communication_score"],
-        feedback["problem_solving"],
-        feedback["confidence"],
-    ]
+    dimensions, scores = _resolve_chart_dimensions(
+        feedback,
+        allow_legacy_4_dim=allow_legacy_4_dim,
+    )
+    categories = [name for name, _, _ in dimensions]
 
     fig = go.Figure()
 
@@ -127,7 +138,7 @@ def create_plotly_radar_chart(feedback: dict[str, Any]) -> go.Figure:
             marker=dict(size=7, color=_INDIGO),
             hovertemplate=(
                 "<b>%{theta}</b><br>"
-                "Score: %{r:.1f}/10"
+                "Score: %{r:.2f}/10"
                 "<extra></extra>"
             ),
         )
@@ -160,33 +171,25 @@ def create_plotly_radar_chart(feedback: dict[str, Any]) -> go.Figure:
     return fig
 
 
-def create_plotly_comparison_bar(feedbacks: list[dict[str, Any]]) -> go.Figure:
+def create_plotly_comparison_bar(
+    feedbacks: list[dict[str, Any]],
+    *,
+    allow_legacy_4_dim: bool = False,
+) -> go.Figure:
     """Create a grouped bar chart comparing scores across questions.
 
-    Each question produces a cluster of four bars — one per evaluation
-    dimension — making it easy to spot relative strengths and weaknesses
-    across the interview.
-
-    Parameters
-    ----------
-    feedbacks : List[Dict[str, Any]]
-        A list of feedback dictionaries.  Each dict must contain
-        ``technical_score``, ``communication_score``,
-        ``problem_solving``, and ``confidence``.  An optional
-        ``question`` key is used for x-axis labels; if absent, questions
-        are numbered sequentially (Q1, Q2, …).
-
-    Returns
-    -------
-    go.Figure
-        A Plotly Figure object ready for rendering.
+    Renders all five canonical dimensions by default, or four dimensions only
+    when ``allow_legacy_4_dim=True`` and ``relevance_score`` is absent. Rejects
+    missing required dimensions and mixed legacy/new collections.
     """
-
-    dimensions = [
-        ("Technical", "technical_score", "#6366F1"),
-        ("Communication", "communication_score", "#10B981"),
-        ("Problem Solving", "problem_solving", "#F59E0B"),
-        ("Confidence", "confidence", "#F43F5E"),
+    dim_averages = compute_dimension_averages(
+        feedbacks,
+        allow_legacy_4_dim=allow_legacy_4_dim,
+    )
+    dimensions = _FIVE_DIMENSIONS if "relevance_score" in dim_averages else _FOUR_DIMENSIONS
+    validated_feedbacks = [
+        validate_evaluation_dimensions(fb, allow_legacy_4_dim=allow_legacy_4_dim)
+        for fb in feedbacks
     ]
 
     question_labels = [
@@ -202,7 +205,7 @@ def create_plotly_comparison_bar(feedbacks: list[dict[str, Any]]) -> go.Figure:
     fig = go.Figure()
 
     for dim_name, key, color in dimensions:
-        values = [fb.get(key, 0) for fb in feedbacks]
+        values = [float(item[key]) for item in validated_feedbacks]
         fig.add_trace(
             go.Bar(
                 name=dim_name,
@@ -214,7 +217,7 @@ def create_plotly_comparison_bar(feedbacks: list[dict[str, Any]]) -> go.Figure:
                 ),
                 hovertemplate=(
                     "<b>%{x}</b><br>"
-                    f"{dim_name}: " + "%{y:.1f}/10"
+                    f"{dim_name}: " + "%{y:.2f}/10"
                     "<extra></extra>"
                 ),
             )

@@ -2,6 +2,7 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 
+from app.constants import SCORING_VERSION_LEGACY_4DIM
 from app.database.connection import get_db
 from app.repository.interview_repository import InterviewRepository
 from app.repository.job_match_repository import JobMatchRepository
@@ -10,6 +11,7 @@ from app.repository.star_repository import STARRepository
 from app.services.analytics_service import AnalyticsService
 from app.services.auth_service import AuthService
 from app.services.report_service import generate_report
+from app.services.scoring_service import get_score_color as get_canonical_score_color
 from app.services.security_utils import escape_html
 
 # ── Authentication guard ───────────────────────────────────────────────────────
@@ -54,11 +56,11 @@ has_stars = len(all_stars) > 0
 has_resumes = len(all_resumes) > 0
 has_jobs = len(all_jobs) > 0
 
-# ── Helper for Colors ────────────────────────────────────────────────────────
-def get_score_color(score: float) -> str:
-    if score >= 80:
+# ── Helper for Readiness Colors (aligned to Analytics 85 / 70 / 50 tiers) ────
+def get_readiness_color(score: float) -> str:
+    if score >= 85:
         return "#10B981"  # Emerald
-    elif score >= 65:
+    elif score >= 70:
         return "#6366F1"  # Indigo
     elif score >= 50:
         return "#F59E0B"  # Amber
@@ -176,7 +178,7 @@ elif not has_interviews and has_stars:
 else:
     # ── READINESS HERO BANNER ─────────────────────────────────────────────────
     r_score = readiness_data["score"]
-    r_color = get_score_color(r_score)
+    r_color = get_readiness_color(r_score)
     r_tier = readiness_data["tier"]
     r_delta_label = readiness_data["delta_label"]
 
@@ -200,12 +202,17 @@ else:
         star_comp = readiness_data.get("star_component")
         career_comp = readiness_data.get("career_component")
 
-        tech_bar_color = get_score_color(tech_comp)
+        weights = readiness_data.get("weights", {"technical": 0.60, "star": 0.20, "career": 0.20})
+        tech_weight_pct = int(weights.get("technical", 0) * 100)
+        star_weight_pct = int(weights.get("star", 0) * 100)
+        career_weight_pct = int(weights.get("career", 0) * 100)
+
+        tech_bar_color = get_readiness_color(tech_comp)
         star_val = star_comp if star_comp is not None else 0
-        star_bar_color = get_score_color(star_val)
+        star_bar_color = get_readiness_color(star_val)
         star_label = f"{star_comp}/100" if star_comp is not None else "Not Calibrated Yet"
         career_val = career_comp if career_comp is not None else 0
-        career_bar_color = get_score_color(career_val)
+        career_bar_color = get_readiness_color(career_val)
         career_label = f"{career_comp}/100" if career_comp is not None else "Not Calibrated Yet"
 
         calibration_html = ""
@@ -213,7 +220,7 @@ else:
         calibration_html += '<div style=\"font-size:14px; font-weight:700; color:var(--text-primary); margin-bottom:14px;\">Readiness Calibration Breakdown</div>'
         calibration_html += '<div style=\"margin-bottom:12px;\">'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += '<span style=\"color:var(--text-muted);">Technical Screening Calibration (Weight 60%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Technical Screening Calibration (Weight {tech_weight_pct}%)</span>'
         calibration_html += f'<span style=\"color:{tech_bar_color};">{tech_comp}/100</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -221,7 +228,7 @@ else:
         calibration_html += '</div></div>'
         calibration_html += '<div style=\"margin-bottom:12px;\">'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += '<span style=\"color:var(--text-muted);">Behavioral STAR Mastery (Weight 20%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Behavioral STAR Mastery (Weight {star_weight_pct}%)</span>'
         calibration_html += f'<span style=\"color:{star_bar_color};">{star_label}</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -229,7 +236,7 @@ else:
         calibration_html += '</div></div>'
         calibration_html += '<div>'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += '<span style=\"color:var(--text-muted);">Resume ATS &amp; Job Match Alignment (Weight 20%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Resume ATS &amp; Job Match Alignment (Weight {career_weight_pct}%)</span>'
         calibration_html += f'<span style=\"color:{career_bar_color};">{career_label}</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -245,7 +252,7 @@ else:
     sc_cols = st.columns(len(scorecard))
     for idx, (dim_name, dim_info) in enumerate(scorecard.items()):
         c_score = dim_info["score"]
-        c_color = get_score_color(c_score)
+        c_color = get_readiness_color(c_score)
         with sc_cols[idx]:
             st.markdown(f"""
             <div class="glass-card" style="padding:16px; text-align:center; height:100%;">
@@ -273,13 +280,15 @@ else:
                 fig = px.line(
                     df_trend,
                     x="Date",
-                    y=["Overall", "Technical", "Problem Solving", "Communication"],
+                    y=["Overall", "Technical", "Problem Solving", "Communication", "Confidence", "Relevance"],
                     markers=True,
                     color_discrete_map={
                         "Overall": "#818CF8",
                         "Technical": "#10B981",
                         "Problem Solving": "#F59E0B",
-                        "Communication": "#38BDF8"
+                        "Communication": "#38BDF8",
+                        "Confidence": "#F43F5E",
+                        "Relevance": "#A78BFA",
                     }
                 )
                 fig.update_layout(
@@ -391,7 +400,8 @@ else:
     for interview in all_interviews:
         try:
             date_str = interview.timestamp.strftime("%b %d, %Y • %H:%M")
-            status_color = "#10B981" if interview.overall_score >= 8 else "#6366F1" if interview.overall_score >= 6 else "#EF4444"
+            status_color = get_canonical_score_color(interview.overall_score, scale=10, places=1)
+            is_legacy_4_dim = interview.scoring_version == SCORING_VERSION_LEGACY_4DIM
 
             with st.expander(f"🎯 {interview.role} ({interview.difficulty}) — Score: {interview.overall_score}/10 — {date_str}"):
                 h_col1, h_col2, h_col3 = st.columns([1, 1, 1])
@@ -408,15 +418,21 @@ else:
                     st.markdown("#### Question Evaluations:")
                     for q_idx, q_eval in enumerate(questions, start=1):
                         ans_preview = q_eval.candidate_answer[:200] + ("..." if len(q_eval.candidate_answer) > 200 else "")
+                        relevance_display = (
+                            "N/A (Legacy 4-dim)"
+                            if is_legacy_4_dim
+                            else f"{q_eval.relevance_score}/10"
+                        )
                         st.markdown(f"""
                         <div class="glass-card" style="padding:14px; margin-bottom:10px;">
                             <div style="font-weight:700; font-size:14px; color:var(--text-primary); margin-bottom:6px;">Q{q_idx}: {escape_html(q_eval.question_text)}</div>
                             <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px;"><strong>Answer:</strong> {escape_html(ans_preview)}</div>
-                            <div style="display:flex; gap:12px; font-size:12px; margin-bottom:6px;">
+                            <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:12px; margin-bottom:6px;">
                                 <span>Technical: <strong>{q_eval.technical_score}/10</strong></span>
                                 <span>Communication: <strong>{q_eval.communication_score}/10</strong></span>
                                 <span>Problem Solving: <strong>{q_eval.problem_solving_score}/10</strong></span>
-                                <span>Relevance: <strong>{q_eval.relevance_score}/10</strong></span>
+                                <span>Confidence: <strong>{q_eval.confidence_score}/10</strong></span>
+                                <span>Relevance: <strong>{relevance_display}</strong></span>
                             </div>
                             <div style="font-size:12px; color:var(--accent-light);"><strong>Summary:</strong> {escape_html(q_eval.summary)}</div>
                         </div>
@@ -428,22 +444,30 @@ else:
                 try:
                     feedbacks_reconstructed = []
                     for q in questions:
-                        feedbacks_reconstructed.append({
+                        fb_entry = {
                             "question": q.question_text,
                             "answer": q.candidate_answer,
                             "technical_score": q.technical_score,
                             "communication_score": q.communication_score,
                             "problem_solving": q.problem_solving_score,
                             "confidence": q.confidence_score,
-                            "relevance_score": q.relevance_score,
                             "summary": q.summary,
                             "strengths": [b.content for b in (q.bullets or []) if b.bullet_type == "strength"],
                             "weaknesses": [b.content for b in (q.bullets or []) if b.bullet_type == "weakness"],
                             "improvements": [b.content for b in (q.bullets or []) if b.bullet_type == "improvement"]
-                        })
+                        }
+                        if not is_legacy_4_dim:
+                            fb_entry["relevance_score"] = q.relevance_score
+                        feedbacks_reconstructed.append(fb_entry)
 
                     if feedbacks_reconstructed:
-                        pdf_buf = generate_report(feedbacks_reconstructed, interview.role)
+                        pdf_buf = generate_report(
+                            feedbacks_reconstructed,
+                            interview.role,
+                            stored_overall_score=interview.overall_score,
+                            stored_status=interview.recommendation_status,
+                            scoring_version=interview.scoring_version,
+                        )
                         st.download_button(
                             label=f"📥 Download PDF Report ({interview.role} - {interview.session_id[:6]})",
                             data=pdf_buf.getvalue(),
