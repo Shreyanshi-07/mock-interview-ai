@@ -7,7 +7,12 @@ AuthService.require_auth()
 import time
 import uuid
 
-from app.constants import DIFFICULTY_LEVELS, INTERVIEW_ROLES, TIMER_OPTIONS
+from app.constants import (
+    DIFFICULTY_LEVELS,
+    INTERVIEW_ROLES,
+    SCORING_VERSION_5DIM,
+    TIMER_OPTIONS,
+)
 
 # Database components
 from app.database.connection import get_db
@@ -20,6 +25,11 @@ from app.services.feedback_service import evaluate_answer
 from app.services.llm_service import generate_interview_questions_with_metadata
 from app.services.report_service import generate_report
 from app.services.resume_service import extract_text_from_pdf
+from app.services.scoring_service import (
+    compute_dimension_averages,
+    compute_overall_score,
+    get_hire_verdict,
+)
 from app.services.security_utils import escape_html
 from app.services.skill_service import extract_skills
 
@@ -335,21 +345,21 @@ def compute_session_stats():
             "feedbacks": [],
         }
 
-    avg_t = round(sum(f.get("technical_score", 0) for f in feedbacks) / evaluated, 1)
-    avg_c = round(sum(f.get("communication_score", 0) for f in feedbacks) / evaluated, 1)
-    avg_p = round(sum(f.get("problem_solving", 0) for f in feedbacks) / evaluated, 1)
-    avg_conf = round(sum(f.get("confidence", 0) for f in feedbacks) / evaluated, 1)
-    avg_r = round(sum(f.get("relevance_score", 0) for f in feedbacks) / evaluated, 1)
-    avg_score = round((avg_t + avg_c + avg_p + avg_conf) / 4, 1)
+    dim_avgs = compute_dimension_averages(feedbacks)
+    avg_t = float(dim_avgs["technical_score"])
+    avg_c = float(dim_avgs["communication_score"])
+    avg_p = float(dim_avgs["problem_solving"])
+    avg_conf = float(dim_avgs["confidence"])
+    avg_r = float(dim_avgs["relevance_score"])
+    avg_score = float(compute_overall_score(feedbacks))
 
-    if avg_score >= 8:
-        status, status_class = "STRONG HIRE", "status-strong-hire"
-    elif avg_score >= 6:
-        status, status_class = "HIRE", "status-hire"
-    elif avg_score >= 4:
-        status, status_class = "HOLD", "status-hold"
-    else:
-        status, status_class = "NO HIRE", "status-no-hire"
+    status = get_hire_verdict(avg_score)
+    status_class = {
+        "STRONG HIRE": "status-strong-hire",
+        "HIRE": "status-hire",
+        "HOLD": "status-hold",
+        "NO HIRE": "status-no-hire",
+    }[status]
 
     return {
         "evaluated": evaluated,
@@ -561,7 +571,8 @@ else:
                         resume_filename=st.session_state.get("resume_filename"),
                         overall_score=final_stats["avg_score"],
                         recommendation_status=final_stats["status"],
-                        questions_data=evaluated_feedbacks
+                        questions_data=evaluated_feedbacks,
+                        scoring_version=SCORING_VERSION_5DIM,
                     )
                 st.session_state[save_key] = True
                 st.success("✅ Session archived to your longitudinal career database!")

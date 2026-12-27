@@ -1,7 +1,11 @@
+import json
+from decimal import Decimal
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.constants import SCORING_VERSION_5DIM, SCORING_VERSION_LEGACY_4DIM
 from app.database.models import (
     Base,
     FeedbackBullet,
@@ -381,3 +385,216 @@ def test_star_repository_crud_and_isolation(db_session, test_user, secondary_use
     assert len(star_repo.get_all_for_user(test_user.id)) == 0
     # Secondary user story remains intact
     assert len(star_repo.get_all_for_user(secondary_user.id)) == 1
+
+
+def test_interview_decimal_round_trip_and_canonical_averages(tmp_path):
+    """Persist and reload 2-decimal question scores, ROUND_HALF_UP averages, and v2_5dim version."""
+    db_file = tmp_path / "decimal_roundtrip.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    try:
+        with Session() as db:
+            user = UserRepository(db).create_user("dec@example.com", "hash_dec")
+            repo = InterviewRepository(db)
+            saved = repo.save_interview(
+                session_id="dec-sess-1",
+                user_id=user.id,
+                role="Backend Engineer",
+                difficulty="Senior",
+                resume_filename="resume.pdf",
+                overall_score=7.4,  # Deliberately distinct from mean to prove no overwrite
+                recommendation_status="HIRE",
+                questions_data=[
+                    {
+                        "question": "Q1",
+                        "answer": "A1",
+                        "technical_score": Decimal("7.555"),  # -> 7.56
+                        "communication_score": 7.0,
+                        "problem_solving": 9.0,
+                        "confidence": 6.0,
+                        "relevance_score": 10.0,
+                        "summary": "S1",
+                        "strengths": [],
+                        "weaknesses": [],
+                        "improvements": [],
+                    },
+                    {
+                        "question": "Q2",
+                        "answer": "A2",
+                        "technical_score": 8.0,
+                        "communication_score": 8.0,
+                        "problem_solving": 7.0,
+                        "confidence": 8.0,
+                        "relevance_score": 9.0,
+                        "summary": "S2",
+                        "strengths": [],
+                        "weaknesses": [],
+                        "improvements": [],
+                    },
+                    {
+                        "question": "Q3",
+                        "answer": "A3",
+                        "technical_score": 6.0,
+                        "communication_score": 7.0,
+                        "problem_solving": 7.0,
+                        "confidence": 7.0,
+                        "relevance_score": 9.0,
+                        "summary": "S3",
+                        "strengths": [],
+                        "weaknesses": [],
+                        "improvements": [],
+                    },
+                ],
+            )
+            saved_id = saved.id
+            user_id = user.id
+
+        # Re-open fresh session to confirm actual SQLite persistence (not identity map cache)
+        with Session() as db:
+            reloaded = InterviewRepository(db).get_interview_by_id(saved_id, user_id=user_id)
+            assert reloaded is not None
+            assert reloaded.scoring_version == SCORING_VERSION_5DIM
+            assert reloaded.overall_score == 7.4
+            assert reloaded.recommendation_status == "HIRE"
+            # (7.56 + 8.00 + 6.00) / 3 = 7.1866... -> 7.19
+            assert reloaded.avg_technical == 7.19
+            # (7 + 8 + 7) / 3 = 7.333... -> 7.33
+            assert reloaded.avg_communication == 7.33
+            # (9 + 7 + 7) / 3 = 7.666... -> 7.67
+            assert reloaded.avg_problem_solving == 7.67
+            # (6 + 8 + 7) / 3 = 7.00
+            assert reloaded.avg_confidence == 7.0
+            # (10 + 9 + 9) / 3 = 9.333... -> 9.33
+            assert reloaded.avg_relevance == 9.33
+
+            q1 = sorted(reloaded.questions, key=lambda q: q.question_index)[0]
+            assert q1.technical_score == 7.56
+            assert type(q1.technical_score) is float
+            assert q1.relevance_score == 10.0
+    finally:
+        engine.dispose()
+
+
+def test_save_interview_version_validation_and_legacy_4_dim_path(db_session, test_user):
+    """v2_5dim rejects missing relevance_score; explicit v1_4dim permits legacy 4-dim saves."""
+    repo = InterviewRepository(db_session)
+    legacy_questions = [
+        {
+            "question": "Legacy Q",
+            "answer": "Legacy A",
+            "technical_score": 8.25,
+            "communication_score": 7.5,
+            "problem_solving": 9.0,
+            "confidence": 6.75,
+            "summary": "Legacy summary",
+        }
+    ]
+
+    with pytest.raises(ValueError, match="relevance_score"):
+        repo.save_interview(
+            session_id="missing-rel-v2",
+            user_id=test_user.id,
+            role="Backend Engineer",
+            difficulty="Mid",
+            resume_filename=None,
+            overall_score=7.9,
+            recommendation_status="HIRE",
+            questions_data=legacy_questions,
+        )
+
+    legacy_saved = repo.save_interview(
+        session_id="explicit-v1-4dim",
+        user_id=test_user.id,
+        role="Backend Engineer",
+        difficulty="Mid",
+        resume_filename=None,
+        overall_score=7.9,
+        recommendation_status="HIRE",
+        questions_data=legacy_questions,
+        scoring_version=SCORING_VERSION_LEGACY_4DIM,
+    )
+    assert legacy_saved.scoring_version == SCORING_VERSION_LEGACY_4DIM
+    assert legacy_saved.avg_technical == 8.25
+    assert legacy_saved.avg_relevance == 0.0
+    assert legacy_saved.questions[0].technical_score == 8.25
+
+    with pytest.raises(ValueError, match="scoring_version"):
+        repo.save_interview(
+            session_id="bad-version",
+            user_id=test_user.id,
+            role="Backend Engineer",
+            difficulty="Mid",
+            resume_filename=None,
+            overall_score=7.0,
+            recommendation_status="HIRE",
+            questions_data=[],
+            scoring_version="invalid_version",
+        )
+
+
+def test_star_repository_decimal_round_trip_json_safe_and_strict_validation(tmp_path):
+    """STARRepository preserves 2-dp component scores, integer overall_score, and Decimal-safe JSON."""
+    db_file = tmp_path / "star_roundtrip.db"
+    engine = create_engine(f"sqlite:///{db_file.as_posix()}", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    try:
+        with Session() as db:
+            user = UserRepository(db).create_user("star@example.com", "hash_star")
+            repo = STARRepository(db)
+            payload = {
+                "situation_score": Decimal("7.555"),  # -> 7.56
+                "task_score": 6.25,
+                "action_score": Decimal("8.95"),
+                "result_score": 9.1,
+                "overall_score": 5,  # Deliberately distinct to prove no silent recomputation
+                "rewritten_star_response": "**Situation:** Decimal test.",
+                "key_improvements": ["Keep metrics concrete."],
+            }
+            saved = repo.save_evaluation(
+                user_id=user.id,
+                question="Tell me about a scaling challenge.",
+                candidate_answer="I scaled the service.",
+                evaluation_result=payload,
+            )
+            saved_id = saved.id
+            user_id = user.id
+
+            # Missing component score rejected
+            for missing_key in ("situation_score", "task_score", "action_score", "result_score", "overall_score"):
+                incomplete = {k: v for k, v in payload.items() if k != missing_key}
+                with pytest.raises(ValueError, match=missing_key):
+                    repo.save_evaluation(user_id, "Q", "A", incomplete)
+
+            # Invalid component and non-integer overall scores rejected
+            with pytest.raises(ValueError):
+                repo.save_evaluation(user_id, "Q", "A", {**payload, "situation_score": "7.5"})
+            with pytest.raises(ValueError):
+                repo.save_evaluation(user_id, "Q", "A", {**payload, "overall_score": 7.5})
+            with pytest.raises(ValueError):
+                repo.save_evaluation(user_id, "Q", "A", {**payload, "overall_score": True})
+
+        with Session() as db:
+            reloaded = STARRepository(db).get_by_id(saved_id, user_id=user_id)
+            assert reloaded is not None
+            assert reloaded.situation_score == 7.56
+            assert reloaded.task_score == 6.25
+            assert reloaded.action_score == 8.95
+            assert reloaded.result_score == 9.1
+            for val in (
+                reloaded.situation_score,
+                reloaded.task_score,
+                reloaded.action_score,
+                reloaded.result_score,
+            ):
+                assert type(val) is float
+            assert reloaded.overall_score == 5
+            assert type(reloaded.overall_score) is int
+
+            parsed_json = json.loads(reloaded.evaluation_data)
+            assert parsed_json["situation_score"] == 7.555
+            assert parsed_json["action_score"] == 8.95
+            assert parsed_json["overall_score"] == 5
+    finally:
+        engine.dispose()

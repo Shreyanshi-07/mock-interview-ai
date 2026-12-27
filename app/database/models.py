@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, DateTime, Float, ForeignKey, Integer, Numeric, String, Text
 from sqlalchemy.orm import relationship
 
 from app.database.connection import Base
@@ -40,6 +40,7 @@ class Interview(Base):
     avg_problem_solving = Column(Float, default=0.0, nullable=False)
     avg_confidence = Column(Float, default=0.0, nullable=False)
     avg_relevance = Column(Float, default=0.0, nullable=False)
+    scoring_version = Column(String(20), nullable=True)
 
     # Relationships
     questions = relationship(
@@ -60,12 +61,12 @@ class QuestionEvaluation(Base):
     question_text = Column(Text, nullable=False)
     candidate_answer = Column(Text, nullable=False)
 
-    # Individual dimension scores
-    technical_score = Column(Integer, nullable=False)
-    communication_score = Column(Integer, nullable=False)
-    problem_solving_score = Column(Integer, nullable=False)
-    confidence_score = Column(Integer, nullable=False)
-    relevance_score = Column(Integer, nullable=False)
+    # Individual dimension scores (2 decimal places, float at ORM boundary)
+    technical_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    communication_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    problem_solving_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    confidence_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    relevance_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
 
     # AI Summary
     summary = Column(Text, nullable=False)
@@ -132,10 +133,10 @@ class STAREvaluation(Base):
     timestamp = Column(DateTime, default=datetime.utcnow, nullable=False)
     question = Column(Text, nullable=False)
     candidate_answer = Column(Text, nullable=False)
-    situation_score = Column(Integer, nullable=False)
-    task_score = Column(Integer, nullable=False)
-    action_score = Column(Integer, nullable=False)
-    result_score = Column(Integer, nullable=False)
+    situation_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    task_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    action_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
+    result_score = Column(Numeric(4, 2, asdecimal=False), nullable=False)
     overall_score = Column(Integer, nullable=False)
     rewritten_star_response = Column(Text, nullable=False)
     evaluation_data = Column(Text, nullable=False)  # JSON string of all feedbacks & improvements

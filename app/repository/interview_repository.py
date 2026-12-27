@@ -3,8 +3,14 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from app.constants import SCORING_VERSION_5DIM, SCORING_VERSION_LEGACY_4DIM
 from app.database.connection import engine
+from app.database.migrations import migrate_sqlite_schema
 from app.database.models import Base, FeedbackBullet, Interview, QuestionEvaluation
+from app.services.scoring_service import (
+    compute_dimension_averages,
+    validate_evaluation_dimensions,
+)
 
 
 class InterviewRepository:
@@ -15,8 +21,9 @@ class InterviewRepository:
 
     @staticmethod
     def create_tables() -> None:
-        """Create all database tables. Safe to call on application startup."""
+        """Create all database tables and apply idempotent SQLite migrations."""
         Base.metadata.create_all(bind=engine)
+        migrate_sqlite_schema(engine)
 
     def save_interview(
         self,
@@ -27,55 +34,83 @@ class InterviewRepository:
         resume_filename: str | None,
         overall_score: float,
         recommendation_status: str,
-        questions_data: list[dict[str, Any]]
+        questions_data: list[dict[str, Any]],
+        scoring_version: str = SCORING_VERSION_5DIM,
     ) -> Interview:
+        """Save a completed interview session, question evaluations, and feedback bullets.
+
+        Validates question scores and computes 2-decimal dimension averages using
+        ``app.services.scoring_service`` while preserving caller-supplied
+        ``overall_score`` and ``recommendation_status`` unchanged.
         """
-        Save a completed interview session, its question-level details, and feedback bullets.
-        Computes and saves average competency snapshots.
-        """
-        # Calculate competency averages from question data
+        if scoring_version not in (SCORING_VERSION_5DIM, SCORING_VERSION_LEGACY_4DIM):
+            raise ValueError(
+                f"Unsupported scoring_version: {scoring_version!r}. "
+                f"Expected {SCORING_VERSION_5DIM!r} or {SCORING_VERSION_LEGACY_4DIM!r}."
+            )
+        allow_legacy_4_dim = scoring_version == SCORING_VERSION_LEGACY_4DIM
+
         q_count = len(questions_data)
+        validated_questions: list[dict[str, float]] = []
         if q_count > 0:
-            avg_tech = sum(q.get("technical_score", 0) for q in questions_data) / q_count
-            avg_comm = sum(q.get("communication_score", 0) for q in questions_data) / q_count
-            avg_prob = sum(q.get("problem_solving", 0) for q in questions_data) / q_count
-            avg_conf = sum(q.get("confidence", 0) for q in questions_data) / q_count
-            avg_rel = sum(q.get("relevance_score", 0) for q in questions_data) / q_count
+            dim_averages = compute_dimension_averages(
+                questions_data,
+                allow_legacy_4_dim=allow_legacy_4_dim,
+            )
+            avg_tech = float(dim_averages["technical_score"])
+            avg_comm = float(dim_averages["communication_score"])
+            avg_prob = float(dim_averages["problem_solving"])
+            avg_conf = float(dim_averages["confidence"])
+            avg_rel = (
+                float(dim_averages["relevance_score"])
+                if "relevance_score" in dim_averages
+                else 0.0
+            )
+            for q in questions_data:
+                validated = validate_evaluation_dimensions(
+                    q,
+                    allow_legacy_4_dim=allow_legacy_4_dim,
+                )
+                validated_questions.append(
+                    {dim: float(score) for dim, score in validated.items()}
+                )
         else:
             avg_tech = avg_comm = avg_prob = avg_conf = avg_rel = 0.0
 
-        # Create Interview record
+        # Create Interview record (preserve caller-supplied overall_score/status)
         interview = Interview(
             session_id=session_id,
             user_id=user_id,
             role=role,
             difficulty=difficulty,
             resume_filename=resume_filename,
-            overall_score=overall_score,
+            overall_score=float(overall_score),
             recommendation_status=recommendation_status,
             question_count=q_count,
-            avg_technical=round(avg_tech, 2),
-            avg_communication=round(avg_comm, 2),
-            avg_problem_solving=round(avg_prob, 2),
-            avg_confidence=round(avg_conf, 2),
-            avg_relevance=round(avg_rel, 2)
+            avg_technical=avg_tech,
+            avg_communication=avg_comm,
+            avg_problem_solving=avg_prob,
+            avg_confidence=avg_conf,
+            avg_relevance=avg_rel,
+            scoring_version=scoring_version,
         )
         self.db.add(interview)
         self.db.flush()  # Populates interview.id
 
         # Create QuestionEvaluation and FeedbackBullet records
         for i, q in enumerate(questions_data):
+            scores = validated_questions[i]
             q_eval = QuestionEvaluation(
                 interview_id=interview.id,
                 question_index=i,
                 question_text=q.get("question", f"Question {i + 1}"),
                 candidate_answer=q.get("answer", ""),
-                technical_score=q.get("technical_score", 0),
-                communication_score=q.get("communication_score", 0),
-                problem_solving_score=q.get("problem_solving", 0),
-                confidence_score=q.get("confidence", 0),
-                relevance_score=q.get("relevance_score", 0),
-                summary=q.get("summary", "")
+                technical_score=scores["technical_score"],
+                communication_score=scores["communication_score"],
+                problem_solving_score=scores["problem_solving"],
+                confidence_score=scores["confidence"],
+                relevance_score=scores.get("relevance_score", 0.0),
+                summary=q.get("summary", ""),
             )
             self.db.add(q_eval)
             self.db.flush()  # Populates q_eval.id
