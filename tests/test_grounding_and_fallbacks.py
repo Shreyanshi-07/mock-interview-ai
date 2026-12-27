@@ -4,12 +4,14 @@
 3. End-to-end multi-user isolation across all entities and analytics
 """
 
+import logging
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
+from app.constants import SCORING_DIMENSIONS
 from app.database.models import Base
 from app.repository.interview_repository import InterviewRepository
 from app.repository.job_match_repository import JobMatchRepository
@@ -135,6 +137,61 @@ class TestLLMFallbacksAndFailureModes:
         # Roadmap handles malformed model output via fallback
         rm = RoadmapService.generate_roadmap("ML Engineer", [], [])
         assert isinstance(rm, dict) and len(rm["weeks"]) == 4
+
+    @patch("app.services.feedback_service.is_live_client_ready", return_value=True)
+    @patch("app.services.feedback_service.client")
+    def test_feedback_malformed_and_incomplete_gemini_responses_fall_back(
+        self, mock_client, _mock_ready, caplog
+    ):
+        """Malformed JSON or missing required dimensions trigger validation warning and safe fallback."""
+        mock_response = MagicMock()
+        mock_response.text = '{"technical_score": 8, "communication_score": 7, "summary": "Incomplete"}'
+        mock_client.models.generate_content.return_value = mock_response
+
+        with caplog.at_level(logging.WARNING, logger="app.services.feedback_service"):
+            result = evaluate_answer("Explain caching.", "Redis caches hot reads.", "Backend Engineer")
+
+        assert "schema/score validation" in caplog.text.lower()
+        for dim in SCORING_DIMENSIONS:
+            assert dim in result
+            assert type(result[dim]) is float
+            assert 0.0 <= result[dim] <= 10.0
+
+    @patch("app.services.llm_service.is_live_client_ready", return_value=True)
+    @patch("app.services.llm_service.client")
+    def test_star_gemini_conflicting_overall_and_invalid_responses(
+        self, mock_client, _mock_ready, caplog
+    ):
+        """Conflicting Gemini overall_score is ignored; invalid components safely fall back."""
+        conflicting_response = MagicMock()
+        conflicting_response.text = (
+            '{"situation_score": 9, "task_score": 9, "action_score": 9, "result_score": 9, '
+            '"overall_score": 1, "situation_feedback": "Good", "task_feedback": "Good", '
+            '"action_feedback": "Good", "result_feedback": "Good", "missing_sections": [], '
+            '"rewritten_star_response": "**Situation:** ...", "key_improvements": []}'
+        )
+        mock_client.models.generate_content.return_value = conflicting_response
+
+        result = STARCoachService.evaluate_star("Conflict question", "I resolved it.")
+        assert result["overall_score"] == 9
+        assert type(result["overall_score"]) is int
+        assert result["situation_score"] == 9.0
+        assert type(result["situation_score"]) is float
+
+        invalid_response = MagicMock()
+        invalid_response.text = (
+            '{"situation_score": "9", "task_score": 9, "action_score": 9, "result_score": 9, '
+            '"situation_feedback": "Good", "task_feedback": "Good", "action_feedback": "Good", '
+            '"result_feedback": "Good", "missing_sections": [], '
+            '"rewritten_star_response": "**Situation:** ...", "key_improvements": []}'
+        )
+        mock_client.models.generate_content.return_value = invalid_response
+        with caplog.at_level(logging.WARNING, logger="app.services.llm_service"):
+            fallback = STARCoachService.evaluate_star("Conflict question", "I resolved it.")
+
+        assert "failed validation" in caplog.text.lower()
+        assert fallback["overall_score"] == 8
+        assert type(fallback["situation_score"]) is float
 
     def test_empty_or_whitespace_inputs_do_not_crash(self):
         """Verify passing empty or whitespace strings handles gracefully across all tools."""

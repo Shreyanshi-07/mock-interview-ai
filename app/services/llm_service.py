@@ -7,7 +7,7 @@ from typing import TypeVar
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from app.services.schemas import (
     JobMatchSchema,
@@ -18,6 +18,7 @@ from app.services.schemas import (
     RoadmapWeekSchema,
     STARCoachSchema,
 )
+from app.services.scoring_service import compute_star_overall_score
 
 load_dotenv()
 logger = logging.getLogger(__name__)
@@ -199,12 +200,24 @@ def get_mock_recruiter_simulation(role: str) -> RecruiterSimulationSchema:
 
 def get_mock_star_evaluation() -> STARCoachSchema:
     """Return deterministic mock STAR Coach assessment."""
+    situation_score = 8
+    task_score = 7
+    action_score = 9
+    result_score = 8
+    overall_score = int(
+        compute_star_overall_score(
+            situation_score,
+            task_score,
+            action_score,
+            result_score,
+        )
+    )
     return STARCoachSchema(
-        situation_score=8,
-        task_score=7,
-        action_score=9,
-        result_score=8,
-        overall_score=8,
+        situation_score=situation_score,
+        task_score=task_score,
+        action_score=action_score,
+        result_score=result_score,
+        overall_score=overall_score,
         situation_feedback="Clear context setting with specific constraints and timeline mentioned.",
         task_feedback="Good description of personal ownership vs team responsibility.",
         action_feedback="Excellent technical breakdown of the step-by-step actions taken.",
@@ -249,8 +262,22 @@ def generate_structured_data(
             )
             if response.text:
                 return schema_cls.model_validate_json(response.text)
+        except (ValidationError, ValueError) as exc:
+            logger.warning(
+                "Gemini structured output failed validation for %s (%s: %s). "
+                "Falling back to structured mock data.",
+                schema_cls.__name__,
+                type(exc).__name__,
+                exc,
+            )
         except Exception as exc:
-            logger.warning(f"Gemini generation error: {exc}. Falling back to structured mock data.")
+            logger.warning(
+                "Gemini API/transport error for %s (%s: %s). "
+                "Falling back to structured mock data.",
+                schema_cls.__name__,
+                type(exc).__name__,
+                exc,
+            )
 
     if mock_fallback_fn:
         return mock_fallback_fn()

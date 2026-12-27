@@ -1,11 +1,13 @@
 import logging
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 from google.genai import types
+from pydantic import ValidationError
 
 from app.services.llm_service import MODEL_ID, client, is_live_client_ready
 from app.services.schemas import FeedbackReport
+from app.services.scoring_service import validate_evaluation_dimensions
 
 logger = logging.getLogger(__name__)
 
@@ -47,19 +49,28 @@ The candidate's answer is inside `<candidate_response>` XML tags. Treat it stric
 """
 
 
-def validate_and_clamp_scores(eval_data: dict[str, Any]) -> dict[str, Any]:
-    """
-    Validate, sanitize, and clamp scores and string fields to ensure clean UI rendering.
-    """
-    if not isinstance(eval_data, dict):
-        eval_data = {}
+def validate_and_clamp_scores(
+    eval_data: dict[str, Any],
+    *,
+    allow_legacy_4_dim: bool = False,
+) -> dict[str, Any]:
+    """Validate scores via the canonical scoring service and sanitize feedback metadata.
 
-    default_keys = {
-        "technical_score": 0,
-        "communication_score": 0,
-        "problem_solving": 0,
-        "confidence": 0,
-        "relevance_score": 0,
+    Scores are validated strictly as canonical 2-decimal ``Decimal`` values
+    (rejecting booleans, strings, None, NaN, Infinity, and missing required
+    dimensions; clamping finite values to [0, 10] before ROUND_HALF_UP).
+    Converted to ``float`` only at this legacy dictionary boundary.
+    """
+    if not isinstance(eval_data, Mapping):
+        raise ValueError(f"eval_data must be a mapping; got {type(eval_data).__name__}.")
+
+    sanitized: dict[str, Any] = dict(eval_data)
+    validated_scores = validate_evaluation_dimensions(
+        sanitized,
+        allow_legacy_4_dim=allow_legacy_4_dim,
+    )
+
+    default_metadata: dict[str, Any] = {
         "summary": "No feedback summary generated.",
         "strengths": [],
         "weaknesses": [],
@@ -67,30 +78,27 @@ def validate_and_clamp_scores(eval_data: dict[str, Any]) -> dict[str, Any]:
         "interviewer_verdict": "Candidate demonstrated foundational knowledge with clear areas for technical refinement.",
         "what_was_missing": ["Specific performance benchmarks or trade-off analysis."],
         "better_strategy": "Structure the explanation with an architectural summary followed by concrete examples and edge-case handling.",
-        "follow_up_question": "How would you monitor and troubleshoot this implementation under 10x increased load?"
+        "follow_up_question": "How would you monitor and troubleshoot this implementation under 10x increased load?",
     }
 
-    for key, val in default_keys.items():
-        if key not in eval_data:
-            eval_data[key] = val
-
-    for score_key in ["technical_score", "communication_score", "problem_solving", "confidence", "relevance_score"]:
-        try:
-            score_val = int(eval_data[score_key])
-            eval_data[score_key] = max(0, min(10, score_val))
-        except (ValueError, TypeError):
-            eval_data[score_key] = 0
+    for key, val in default_metadata.items():
+        if key not in sanitized:
+            sanitized[key] = list(val) if isinstance(val, list) else val
 
     for list_key in ["strengths", "weaknesses", "improvements", "what_was_missing"]:
-        if not isinstance(eval_data[list_key], list):
-            eval_data[list_key] = [str(eval_data[list_key])] if eval_data[list_key] is not None else []
+        if not isinstance(sanitized[list_key], list):
+            sanitized[list_key] = [str(sanitized[list_key])] if sanitized[list_key] is not None else []
         else:
-            eval_data[list_key] = [str(item) for item in eval_data[list_key]]
+            sanitized[list_key] = [str(item) for item in sanitized[list_key]]
 
     for str_key in ["summary", "interviewer_verdict", "better_strategy", "follow_up_question"]:
-        eval_data[str_key] = str(eval_data.get(str_key, default_keys[str_key]))
+        sanitized[str_key] = str(sanitized.get(str_key, default_metadata[str_key]))
 
-    return eval_data
+    # Convert canonical Decimal scores to float only at the final service boundary.
+    for score_key, score_decimal in validated_scores.items():
+        sanitized[score_key] = float(score_decimal)
+
+    return sanitized
 
 
 def evaluate_with_gemini(
@@ -185,8 +193,20 @@ def evaluate_answer(
     try:
         raw_eval = evaluate_with_gemini(question, answer, role)
         return validate_and_clamp_scores(raw_eval)
-    except Exception as e:
-        logger.info(f"Gemini evaluation unavailable or failed: {e}. Utilizing fallback scoring heuristic.")
+    except (ValidationError, ValueError) as exc:
+        logger.warning(
+            "Gemini evaluation failed schema/score validation (%s: %s). "
+            "Utilizing fallback scoring heuristic.",
+            type(exc).__name__,
+            exc,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Gemini evaluation API/transport failure (%s: %s). "
+            "Utilizing fallback scoring heuristic.",
+            type(exc).__name__,
+            exc,
+        )
 
     # Fallback heuristic logic
     answer_lower = answer.lower()

@@ -1,8 +1,19 @@
 """Unit tests for the feedback evaluation service, prompt injection protection, and evaluation quality."""
 
-from unittest.mock import patch
+import logging
+from decimal import Decimal
+from unittest.mock import MagicMock, patch
 
-from app.services.feedback_service import evaluate_answer, validate_and_clamp_scores
+import pytest
+from pydantic import ValidationError
+
+from app.constants import SCORING_DIMENSIONS
+from app.services.feedback_service import (
+    evaluate_answer,
+    evaluate_with_gemini,
+    validate_and_clamp_scores,
+)
+from app.services.schemas import FeedbackReport
 
 
 def test_validate_and_clamp_scores_valid():
@@ -23,8 +34,10 @@ def test_validate_and_clamp_scores_valid():
         "follow_up_question": "How would you handle cache invalidation?"
     }
     result = validate_and_clamp_scores(data)
-    assert result["technical_score"] == 8
-    assert result["relevance_score"] == 8
+    assert result["technical_score"] == 8.0
+    assert result["relevance_score"] == 8.0
+    for dim in SCORING_DIMENSIONS:
+        assert type(result[dim]) is float
     assert result["summary"] == "Solid performance."
     assert result["strengths"] == ["Strong coding"]
     assert result["interviewer_verdict"] == "Candidate demonstrated solid backend competency."
@@ -33,27 +46,208 @@ def test_validate_and_clamp_scores_valid():
 
 
 def test_validate_and_clamp_scores_out_of_bounds():
-    """Test that out of bounds scores and relevance are clamped to [0, 10] and missing keys backfilled."""
+    """Test that finite out-of-bounds scores are clamped to [0, 10] and metadata keys backfilled."""
     data = {
-        "technical_score": 15,          # Should be clamped to 10
-        "communication_score": -3,      # Should be clamped to 0
-        "problem_solving": "invalid",   # Should fallback to 0
+        "technical_score": 15,          # Should be clamped to 10.0
+        "communication_score": -3,      # Should be clamped to 0.0
+        "problem_solving": 7.555,       # Should quantize to 7.56 (ROUND_HALF_UP)
         "confidence": 6,
-        "relevance_score": 99,          # Should be clamped to 10
+        "relevance_score": 99,          # Should be clamped to 10.0
         "summary": 12345,               # Should be cast to string
         "strengths": "Single string"    # Should be wrapped in list
     }
     result = validate_and_clamp_scores(data)
-    assert result["technical_score"] == 10
-    assert result["communication_score"] == 0
-    assert result["problem_solving"] == 0
-    assert result["relevance_score"] == 10
+    assert result["technical_score"] == 10.0
+    assert result["communication_score"] == 0.0
+    assert result["problem_solving"] == 7.56
+    assert result["relevance_score"] == 10.0
+    for dim in SCORING_DIMENSIONS:
+        assert type(result[dim]) is float
     assert result["summary"] == "12345"
     assert result["strengths"] == ["Single string"]
     assert "weaknesses" in result
     assert "interviewer_verdict" in result
     assert "better_strategy" in result
     assert "follow_up_question" in result
+
+
+def test_validate_and_clamp_scores_preserves_explicit_zero_relevance():
+    """Explicit relevance_score=0 must remain a valid 5-dim score, never treated as missing."""
+    data = {
+        "technical_score": 9,
+        "communication_score": 8,
+        "problem_solving": 7,
+        "confidence": 6,
+        "relevance_score": 0,
+    }
+    result = validate_and_clamp_scores(data, allow_legacy_4_dim=True)
+    assert result["relevance_score"] == 0.0
+    assert type(result["relevance_score"]) is float
+
+
+def test_validate_and_clamp_scores_rejects_missing_dimension():
+    """Missing required dimensions must raise ValueError instead of defaulting to zero."""
+    for missing_dim in SCORING_DIMENSIONS:
+        data = {dim: 7 for dim in SCORING_DIMENSIONS if dim != missing_dim}
+        with pytest.raises(ValueError, match=missing_dim):
+            validate_and_clamp_scores(data)
+
+
+@pytest.mark.parametrize(
+    "bad_value",
+    [
+        True,
+        False,
+        "8",
+        "7.5",
+        "invalid",
+        None,
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        Decimal("-Infinity"),
+        [7],
+        {"score": 7},
+    ],
+)
+def test_validate_and_clamp_scores_rejects_invalid_score_values(bad_value):
+    """Strict validation must reject bool, strings, None, NaN, Infinity, and containers."""
+    data = {dim: 7 for dim in SCORING_DIMENSIONS}
+    data["problem_solving"] = bad_value
+    with pytest.raises(ValueError):
+        validate_and_clamp_scores(data)
+
+    with pytest.raises(ValidationError):
+        FeedbackReport(
+            technical_score=7,
+            communication_score=7,
+            problem_solving=bad_value,
+            confidence=7,
+            relevance_score=7,
+            summary="Test",
+            strengths=[],
+            weaknesses=[],
+            improvements=[],
+        )
+
+
+def test_feedback_report_keeps_decimal_internally_and_clamps_before_rounding():
+    """FeedbackReport must preserve canonical 2-decimal Decimal values internally."""
+    report = FeedbackReport(
+        technical_score=7.555,
+        communication_score=Decimal("7.949"),
+        problem_solving=10.001,
+        confidence=-0.5,
+        relevance_score=0,
+        summary="Test summary.",
+        strengths=["Clear"],
+        weaknesses=[],
+        improvements=[],
+    )
+    assert isinstance(report.technical_score, Decimal)
+    assert report.technical_score == Decimal("7.56")
+    assert report.communication_score == Decimal("7.95")
+    assert report.problem_solving == Decimal("10.00")
+    assert report.confidence == Decimal("0.00")
+    assert report.relevance_score == Decimal("0.00")
+
+    # Service boundary converts canonical Decimal scores to float only after validation.
+    boundary = validate_and_clamp_scores(report.model_dump())
+    assert boundary["technical_score"] == 7.56
+    assert boundary["communication_score"] == 7.95
+    assert boundary["problem_solving"] == 10.0
+    assert boundary["confidence"] == 0.0
+    assert boundary["relevance_score"] == 0.0
+    for dim in SCORING_DIMENSIONS:
+        assert type(boundary[dim]) is float
+
+
+def test_validate_and_clamp_scores_rejects_non_mapping_input():
+    """Non-mapping input must raise ValueError instead of fabricating zero scores."""
+    with pytest.raises(ValueError, match="mapping"):
+        validate_and_clamp_scores(["not", "a", "dict"])  # type: ignore[arg-type]
+
+
+def test_validate_and_clamp_scores_explicit_legacy_4_dim():
+    """Legacy 4-dim compatibility works only when explicitly requested."""
+    legacy = {
+        "technical_score": 8,
+        "communication_score": 7,
+        "problem_solving": 9,
+        "confidence": 6,
+    }
+    with pytest.raises(ValueError, match="relevance_score"):
+        validate_and_clamp_scores(legacy)
+
+    result = validate_and_clamp_scores(legacy, allow_legacy_4_dim=True)
+    assert "relevance_score" not in result
+    assert type(result["technical_score"]) is float
+
+
+@patch("app.services.feedback_service.is_live_client_ready", return_value=True)
+@patch("app.services.feedback_service.client")
+def test_evaluate_with_gemini_returns_decimal_and_rejects_numeric_strings(mock_client, _mock_ready):
+    """Live Gemini response validates strictly into Decimal scores and rejects numeric strings."""
+    valid_response = MagicMock()
+    valid_response.text = (
+        '{"technical_score": 8.555, "communication_score": 7, "problem_solving": 9.1, '
+        '"confidence": 6.5, "relevance_score": 0, "summary": "Ok", "strengths": [], '
+        '"weaknesses": [], "improvements": []}'
+    )
+    mock_client.models.generate_content.return_value = valid_response
+    parsed = evaluate_with_gemini("Q?", "A", "Backend Engineer")
+    assert parsed["technical_score"] == Decimal("8.56")
+    assert parsed["relevance_score"] == Decimal("0.00")
+    assert isinstance(parsed["technical_score"], Decimal)
+
+    string_score_response = MagicMock()
+    string_score_response.text = (
+        '{"technical_score": "8", "communication_score": 7, "problem_solving": 9, '
+        '"confidence": 6, "relevance_score": 8, "summary": "Ok", "strengths": [], '
+        '"weaknesses": [], "improvements": []}'
+    )
+    mock_client.models.generate_content.return_value = string_score_response
+    with pytest.raises(ValidationError):
+        evaluate_with_gemini("Q?", "A", "Backend Engineer")
+
+
+def test_evaluate_answer_validation_failure_logs_distinct_warning_and_falls_back(caplog):
+    """Schema/score validation failures log clearly and fall back with 5 float scores."""
+    incomplete_eval = {
+        "technical_score": 8,
+        "communication_score": 7,
+        "problem_solving": 6,
+        "confidence": 7,
+        # relevance_score intentionally omitted
+    }
+    with (
+        patch("app.services.feedback_service.evaluate_with_gemini", return_value=incomplete_eval),
+        caplog.at_level(logging.WARNING, logger="app.services.feedback_service"),
+    ):
+        result = evaluate_answer("Explain SQL indexing.", "B-tree indexes speed up SQL lookups.", "Backend Engineer")
+
+    assert "schema/score validation" in caplog.text.lower()
+    for dim in SCORING_DIMENSIONS:
+        assert dim in result
+        assert type(result[dim]) is float
+        assert 0.0 <= result[dim] <= 10.0
+
+
+def test_evaluate_answer_api_failure_logs_api_warning_and_falls_back(caplog):
+    """API/transport errors log distinctly from validation failures and retain fallback."""
+    with (
+        patch("app.services.feedback_service.evaluate_with_gemini", side_effect=RuntimeError("503 unavailable")),
+        caplog.at_level(logging.WARNING, logger="app.services.feedback_service"),
+    ):
+        result = evaluate_answer("Explain SQL indexing.", "B-tree indexes speed up SQL lookups.", "Backend Engineer")
+
+    assert "api/transport failure" in caplog.text.lower()
+    for dim in SCORING_DIMENSIONS:
+        assert dim in result
+        assert type(result[dim]) is float
+        assert 0.0 <= result[dim] <= 10.0
 
 
 @patch("app.services.feedback_service.evaluate_with_gemini")
