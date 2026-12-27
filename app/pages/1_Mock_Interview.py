@@ -21,8 +21,14 @@ from app.services.chart_service import (
     create_plotly_comparison_bar,
     create_plotly_radar_chart,
 )
-from app.services.feedback_service import evaluate_answer
-from app.services.llm_service import generate_interview_questions_with_metadata
+from app.services.feedback_service import (
+    evaluate_answer,
+    is_genuine_ai_evaluation,
+)
+from app.services.llm_service import (
+    generate_interview_questions_with_metadata,
+    is_live_client_ready,
+)
 from app.services.report_service import generate_report
 from app.services.resume_service import extract_text_from_pdf
 from app.services.scoring_service import (
@@ -291,6 +297,21 @@ for key, default in INIT_DEFAULTS.items():
 
 # ── Helper Functions ─────────────────────────────────────────────────────────
 
+def _clean_feedback_text(value) -> str:
+    """Return stripped feedback text, or empty string for missing/blank/literal 'None' values."""
+    if not isinstance(value, str):
+        return ""
+    cleaned = value.strip()
+    return "" if cleaned in ("", "None") else cleaned
+
+
+def _clean_feedback_list(values) -> list[str]:
+    """Return non-blank, non-'None' string items from a feedback list."""
+    if not isinstance(values, list):
+        return []
+    return [cleaned for item in values if (cleaned := _clean_feedback_text(item))]
+
+
 def render_score_card(label: str, score: float):
     """Render a single glassmorphism score card with animated bar."""
     color = get_score_color(score, scale=10, places=2)
@@ -308,13 +329,18 @@ def render_score_card(label: str, score: float):
 
 
 def compute_session_stats():
-    """Compute aggregated statistics for evaluated questions."""
+    """Compute aggregated statistics strictly from genuine AI-evaluated questions."""
     questions = st.session_state.questions or []
     feedbacks = []
+    unavailable_count = 0
     for i in range(len(questions)):
         fk = f"feedback_{i}"
         if fk in st.session_state:
-            feedbacks.append(st.session_state[fk])
+            fb = st.session_state[fk]
+            if is_genuine_ai_evaluation(fb):
+                feedbacks.append(fb)
+            else:
+                unavailable_count += 1
 
     evaluated = len(feedbacks)
     total = len(questions)
@@ -322,6 +348,8 @@ def compute_session_stats():
     if evaluated == 0:
         return {
             "evaluated": 0,
+            "unavailable_count": unavailable_count,
+            "all_genuine": False,
             "total": total,
             "avg_score": 0.0,
             "avg_technical": 0.0,
@@ -352,6 +380,8 @@ def compute_session_stats():
 
     return {
         "evaluated": evaluated,
+        "unavailable_count": unavailable_count,
+        "all_genuine": (evaluated == total and total > 0 and unavailable_count == 0),
         "total": total,
         "avg_score": avg_score,
         "avg_technical": avg_t,
@@ -390,6 +420,12 @@ st.markdown(
     unsafe_allow_html=True
 )
 st.markdown('<hr class="styled-divider">', unsafe_allow_html=True)
+
+if not is_live_client_ready():
+    st.warning(
+        "⚠️ **Live AI evaluation is unavailable** (Gemini API key is not configured or mock mode is active). "
+        "Submitted answers will not receive fabricated scores and will not be saved as AI evaluations."
+    )
 
 
 # ── Sidebar ──────────────────────────────────────────────────────────────────
@@ -494,105 +530,121 @@ else:
         evaluated_feedbacks = []
         for i, q in enumerate(questions):
             fk = f"feedback_{i}"
-            if fk in st.session_state:
+            if fk in st.session_state and is_genuine_ai_evaluation(st.session_state[fk]):
                 fb_data = st.session_state[fk].copy()
                 fb_data["question"] = q
                 fb_data["answer"] = st.session_state.get(f"answer_{i}", "")
                 evaluated_feedbacks.append(fb_data)
 
-        sum_col1, sum_col2 = st.columns([1, 2])
-        with sum_col1:
-            st.markdown(f"""
-            <div class="glass-card" style="text-align:center;padding:32px;">
-                <div style="font-size:12px;color:var(--text-muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">Overall Composite Score</div>
-                <div style="font-size:56px;font-weight:900;color:var(--accent-light);line-height:1;">{final_stats['avg_score']}</div>
-                <div style="font-size:14px;color:var(--text-muted);margin-top:4px;">out of 10</div>
-                <div style="margin-top:16px;"><span class="status-badge {final_stats['status_class']}">{final_stats['status']}</span></div>
-                <div style="margin-top:12px;font-size:12px;color:var(--text-muted);">{final_stats['evaluated']} of {total_q} questions evaluated</div>
-            </div>
-            """, unsafe_allow_html=True)
+        if final_stats["unavailable_count"] > 0:
+            st.warning(
+                f"⚠️ {final_stats['unavailable_count']} question(s) could not be evaluated by Gemini AI "
+                "and are excluded from scoring, persistence, and PDF reporting. "
+                "Return to the question stepper to retry."
+            )
 
-        with sum_col2:
-            dims = [
-                ("Technical Depth", final_stats["avg_technical"]),
-                ("Communication Clarity", final_stats["avg_communication"]),
-                ("Problem Solving & Logic", final_stats["avg_problem_solving"]),
-                ("Confidence & Delivery", final_stats["avg_confidence"]),
-                ("Answer Relevance", final_stats["avg_relevance"]),
-            ]
-            bars_html = ""
-            for dim_label, dim_score in dims:
-                color = get_score_color(dim_score, scale=10, places=2)
-                pct = dim_score * 10
-                bars_html += (
-                    f'<div style="margin-bottom:12px;">'
-                    f'<div style="display:flex;justify-content:space-between;margin-bottom:4px;">'
-                    f'<span style="font-size:13px;font-weight:600;color:var(--text-muted);">{dim_label}</span>'
-                    f'<span style="font-size:13px;font-weight:700;color:{color};">{dim_score}/10</span>'
-                    f'</div>'
-                    f'<div class="score-bar-track" style="height:8px;">'
-                    f'<div class="score-bar-fill" style="width:{pct}%;background:linear-gradient(90deg,{color},{color}dd);"></div>'
-                    f'</div>'
-                    f'</div>'
-                )
-            st.markdown(f"""
-            <div class="glass-card" style="padding:24px;">
-                <div style="font-size:15px;font-weight:700;margin-bottom:14px;">Competency Breakdown</div>
-                {bars_html}
-            </div>
-            """, unsafe_allow_html=True)
-
-        if len(evaluated_feedbacks) > 1:
-            comp_fig = create_plotly_comparison_bar(evaluated_feedbacks)
-            st.plotly_chart(comp_fig, use_container_width=True, key="summary_comp_bar")
-
-        # Save to Database if fully evaluated
-        save_key = f"saved_session_{st.session_state.session_id}"
-        if not st.session_state.get(save_key) and final_stats["evaluated"] == total_q:
-            try:
-                with get_db() as db:
-                    repo = InterviewRepository(db)
-                    repo.save_interview(
-                        session_id=st.session_state.session_id,
-                        user_id=st.session_state.user_id,
-                        role=role,
-                        difficulty=difficulty,
-                        resume_filename=st.session_state.get("resume_filename"),
-                        overall_score=final_stats["avg_score"],
-                        recommendation_status=final_stats["status"],
-                        questions_data=evaluated_feedbacks,
-                        scoring_version=SCORING_VERSION_5DIM,
-                    )
-                st.session_state[save_key] = True
-                st.success("✅ Session archived to your longitudinal career database!")
-            except Exception as e:
-                st.warning(f"Note: Could not archive session: {e}")
-
-        # PDF Download
-        pdf_col1, pdf_col2 = st.columns([1, 1])
-        with pdf_col1:
-            try:
-                pdf_buffer = generate_report(
-                    evaluated_feedbacks,
-                    role,
-                    stored_overall_score=final_stats["avg_score"],
-                    stored_status=final_stats["status"],
-                    scoring_version=SCORING_VERSION_5DIM,
-                )
-                st.download_button(
-                    label="📥 Download Executive Assessment Report (PDF)",
-                    data=pdf_buffer.getvalue(),
-                    file_name="executive_interview_report.pdf",
-                    mime="application/pdf",
-                    use_container_width=True,
-                )
-            except Exception as e:
-                st.error(f"Failed to compile PDF: {e}")
-
-        with pdf_col2:
+        if final_stats["evaluated"] == 0:
+            st.info(
+                "No genuine AI evaluations are available for this session yet. "
+                "Return to the question stepper to evaluate or retry your responses."
+            )
             if st.button("⬅ Return to Question Stepper", use_container_width=True):
                 st.session_state.view_summary = False
                 st.rerun()
+        else:
+            sum_col1, sum_col2 = st.columns([1, 2])
+            with sum_col1:
+                st.markdown(f"""
+                <div class="glass-card" style="text-align:center;padding:32px;">
+                    <div style="font-size:12px;color:var(--text-muted);text-transform:uppercase;letter-spacing:1px;margin-bottom:8px;">Overall Composite Score</div>
+                    <div style="font-size:56px;font-weight:900;color:var(--accent-light);line-height:1;">{final_stats['avg_score']}</div>
+                    <div style="font-size:14px;color:var(--text-muted);margin-top:4px;">out of 10</div>
+                    <div style="margin-top:16px;"><span class="status-badge {final_stats['status_class']}">{final_stats['status']}</span></div>
+                    <div style="margin-top:12px;font-size:12px;color:var(--text-muted);">{final_stats['evaluated']} of {total_q} questions AI-evaluated</div>
+                </div>
+                """, unsafe_allow_html=True)
+
+            with sum_col2:
+                dims = [
+                    ("Technical Depth", final_stats["avg_technical"]),
+                    ("Communication Clarity", final_stats["avg_communication"]),
+                    ("Problem Solving & Logic", final_stats["avg_problem_solving"]),
+                    ("Confidence & Delivery", final_stats["avg_confidence"]),
+                    ("Answer Relevance", final_stats["avg_relevance"]),
+                ]
+                bars_html = ""
+                for dim_label, dim_score in dims:
+                    color = get_score_color(dim_score, scale=10, places=2)
+                    pct = dim_score * 10
+                    bars_html += (
+                        f'<div style="margin-bottom:12px;">'
+                        f'<div style="display:flex;justify-content:space-between;margin-bottom:4px;">'
+                        f'<span style="font-size:13px;font-weight:600;color:var(--text-muted);">{dim_label}</span>'
+                        f'<span style="font-size:13px;font-weight:700;color:{color};">{dim_score}/10</span>'
+                        f'</div>'
+                        f'<div class="score-bar-track" style="height:8px;">'
+                        f'<div class="score-bar-fill" style="width:{pct}%;background:linear-gradient(90deg,{color},{color}dd);"></div>'
+                        f'</div>'
+                        f'</div>'
+                    )
+                st.markdown(f"""
+                <div class="glass-card" style="padding:24px;">
+                    <div style="font-size:15px;font-weight:700;margin-bottom:14px;">Competency Breakdown</div>
+                    {bars_html}
+                </div>
+                """, unsafe_allow_html=True)
+
+            if len(evaluated_feedbacks) > 1:
+                comp_fig = create_plotly_comparison_bar(evaluated_feedbacks)
+                st.plotly_chart(comp_fig, use_container_width=True, key="summary_comp_bar")
+
+            # Save to Database ONLY when every question has a genuine Gemini evaluation
+            save_key = f"saved_session_{st.session_state.session_id}"
+            if not st.session_state.get(save_key) and final_stats["all_genuine"]:
+                try:
+                    with get_db() as db:
+                        repo = InterviewRepository(db)
+                        repo.save_interview(
+                            session_id=st.session_state.session_id,
+                            user_id=st.session_state.user_id,
+                            role=role,
+                            difficulty=difficulty,
+                            resume_filename=st.session_state.get("resume_filename"),
+                            overall_score=final_stats["avg_score"],
+                            recommendation_status=final_stats["status"],
+                            questions_data=evaluated_feedbacks,
+                            scoring_version=SCORING_VERSION_5DIM,
+                        )
+                    st.session_state[save_key] = True
+                    st.success("✅ Session archived to your longitudinal career database!")
+                except Exception as e:
+                    st.warning(f"Note: Could not archive session: {e}")
+
+            # PDF Download
+            pdf_col1, pdf_col2 = st.columns([1, 1])
+            with pdf_col1:
+                try:
+                    pdf_buffer = generate_report(
+                        evaluated_feedbacks,
+                        role,
+                        stored_overall_score=final_stats["avg_score"],
+                        stored_status=final_stats["status"],
+                        scoring_version=SCORING_VERSION_5DIM,
+                    )
+                    st.download_button(
+                        label="📥 Download Executive Assessment Report (PDF)",
+                        data=pdf_buffer.getvalue(),
+                        file_name="executive_interview_report.pdf",
+                        mime="application/pdf",
+                        use_container_width=True,
+                    )
+                except Exception as e:
+                    st.error(f"Failed to compile PDF: {e}")
+
+            with pdf_col2:
+                if st.button("⬅ Return to Question Stepper", use_container_width=True):
+                    st.session_state.view_summary = False
+                    st.rerun()
 
     else:
         # ── Stepper Header & Pill Navigation ─────────────────────────────────
@@ -611,8 +663,13 @@ else:
         pill_cols = st.columns(total_q)
         for i in range(total_q):
             with pill_cols[i]:
-                is_eval = f"feedback_{i}" in st.session_state
-                label_icon = "✅ " if is_eval else ""
+                fb_item = st.session_state.get(f"feedback_{i}")
+                if is_genuine_ai_evaluation(fb_item):
+                    label_icon = "✅ "
+                elif fb_item is not None:
+                    label_icon = "⚠️ "
+                else:
+                    label_icon = ""
                 btn_type = "primary" if i == curr_idx else "secondary"
                 if st.button(f"{label_icon}Q{i + 1}", key=f"pill_btn_{i}", use_container_width=True, type=btn_type):
                     st.session_state.current_question_idx = i
@@ -673,60 +730,91 @@ else:
             fb = st.session_state[feedback_key]
             st.markdown('<hr class="styled-divider">', unsafe_allow_html=True)
 
-            # Interviewer Verdict Banner
-            if fb.get("interviewer_verdict"):
-                st.markdown(
-                    f'<div class="verdict-banner">'
-                    f'<strong>⚖️ Interviewer Verdict:</strong> {escape_html(fb["interviewer_verdict"])}'
-                    f'</div>',
-                    unsafe_allow_html=True
+            if not is_genuine_ai_evaluation(fb):
+                error_msg = fb.get(
+                    "error_message",
+                    "AI evaluation is unavailable or did not produce a genuine Gemini assessment. "
+                    "No numerical score was recorded.",
                 )
+                st.warning(f"⚠️ **Evaluation Unavailable:** {escape_html(error_msg)}")
+                if st.button(f"🔄 Retry Evaluation Q{curr_idx + 1}", key=f"retry_eval_btn_{curr_idx}", use_container_width=True):
+                    if answer and answer.strip():
+                        with st.spinner("🧠 Retrying Gemini AI evaluation..."):
+                            st.session_state[feedback_key] = evaluate_answer(
+                                question=questions[curr_idx],
+                                answer=answer,
+                                role=role
+                            )
+                        st.rerun()
+                    else:
+                        st.warning("Please type your response before retrying evaluation.")
+            else:
+                st.caption("Evaluated by Gemini AI")
+                # Interviewer Verdict Banner
+                if _clean_feedback_text(fb.get("interviewer_verdict")):
+                    st.markdown(
+                        f'<div class="verdict-banner">'
+                        f'<strong>⚖️ Interviewer Verdict:</strong> {escape_html(fb["interviewer_verdict"])}'
+                        f'</div>',
+                        unsafe_allow_html=True
+                    )
 
-            # Score Cards Row
-            sc1, sc2, sc3, sc4, sc5 = st.columns(5)
-            with sc1:
-                render_score_card("Technical Depth", fb["technical_score"])
-            with sc2:
-                render_score_card("Communication", fb["communication_score"])
-            with sc3:
-                render_score_card("Problem Solving", fb["problem_solving"])
-            with sc4:
-                render_score_card("Confidence", fb["confidence"])
-            with sc5:
-                render_score_card("Relevance", fb["relevance_score"])
+                # Score Cards Row
+                sc1, sc2, sc3, sc4, sc5 = st.columns(5)
+                with sc1:
+                    render_score_card("Technical Depth", fb["technical_score"])
+                with sc2:
+                    render_score_card("Communication", fb["communication_score"])
+                with sc3:
+                    render_score_card("Problem Solving", fb["problem_solving"])
+                with sc4:
+                    render_score_card("Confidence", fb["confidence"])
+                with sc5:
+                    render_score_card("Relevance", fb["relevance_score"])
 
-            # Radar Chart + Summary Row
-            r_col1, r_col2 = st.columns([1, 1])
-            with r_col1:
-                radar_fig = create_plotly_radar_chart(fb)
-                st.plotly_chart(radar_fig, use_container_width=True, key=f"radar_chart_{curr_idx}")
-            with r_col2:
-                st.markdown(f"""
-                <div class="glass-card" style="padding:20px; height:100%;">
-                    <div style="font-size:12px;font-weight:700;color:var(--accent-light);text-transform:uppercase;margin-bottom:8px;">Evaluation Summary</div>
-                    <div style="font-size:14px;line-height:1.7;color:var(--text-primary);">{escape_html(fb.get("summary", ""))}</div>
-                </div>
-                """, unsafe_allow_html=True)
+                # Radar Chart + Summary Row
+                r_col1, r_col2 = st.columns([1, 1])
+                with r_col1:
+                    radar_fig = create_plotly_radar_chart(fb)
+                    st.plotly_chart(radar_fig, use_container_width=True, key=f"radar_chart_{curr_idx}")
+                with r_col2:
+                    summary_text = _clean_feedback_text(fb.get("summary"))
+                    if summary_text:
+                        st.markdown(f"""
+                        <div class="glass-card" style="padding:20px; height:100%;">
+                            <div style="font-size:12px;font-weight:700;color:var(--accent-light);text-transform:uppercase;margin-bottom:8px;">Evaluation Summary</div>
+                            <div style="font-size:14px;line-height:1.7;color:var(--text-primary);">{escape_html(summary_text)}</div>
+                        </div>
+                        """, unsafe_allow_html=True)
 
-            # Structured Insights: Strengths, Gaps, Strategy, Follow-up
-            st.markdown("<br>", unsafe_allow_html=True)
-            ins_col1, ins_col2, ins_col3 = st.columns(3)
+                # Structured Insights: Strengths, Gaps, Strategy, Follow-up, Improvements
+                st.markdown("<br>", unsafe_allow_html=True)
+                ins_col1, ins_col2, ins_col3 = st.columns(3)
 
-            with ins_col1:
-                st.markdown('<div style="font-size:14px;font-weight:700;color:var(--success);margin-bottom:8px;">💪 What You Did Well</div>', unsafe_allow_html=True)
-                for s in fb.get("strengths", []):
-                    st.markdown(f'<div class="feedback-item feedback-strength">{escape_html(s)}</div>', unsafe_allow_html=True)
+                with ins_col1:
+                    st.markdown('<div style="font-size:14px;font-weight:700;color:var(--success);margin-bottom:8px;">💪 What You Did Well</div>', unsafe_allow_html=True)
+                    for s in _clean_feedback_list(fb.get("strengths")):
+                        st.markdown(f'<div class="feedback-item feedback-strength">{escape_html(s)}</div>', unsafe_allow_html=True)
 
-            with ins_col2:
-                st.markdown('<div style="font-size:14px;font-weight:700;color:var(--rose);margin-bottom:8px;">⚠️ What Was Missing / Gaps</div>', unsafe_allow_html=True)
-                for m in fb.get("what_was_missing", fb.get("weaknesses", [])):
-                    st.markdown(f'<div class="feedback-item feedback-weakness">{escape_html(m)}</div>', unsafe_allow_html=True)
+                with ins_col2:
+                    st.markdown('<div style="font-size:14px;font-weight:700;color:var(--rose);margin-bottom:8px;">⚠️ What Was Missing / Gaps</div>', unsafe_allow_html=True)
+                    gap_items = _clean_feedback_list(fb.get("what_was_missing")) or _clean_feedback_list(fb.get("weaknesses"))
+                    for m in gap_items:
+                        st.markdown(f'<div class="feedback-item feedback-weakness">{escape_html(m)}</div>', unsafe_allow_html=True)
 
-            with ins_col3:
-                st.markdown('<div style="font-size:14px;font-weight:700;color:var(--accent-light);margin-bottom:8px;">🚀 Better Answer Strategy</div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="feedback-item feedback-improvement">{escape_html(fb.get("better_strategy", "Structure with core principles, trade-offs, and real examples."))}</div>', unsafe_allow_html=True)
-                if fb.get("follow_up_question"):
-                    st.markdown(f'<div class="feedback-item feedback-improvement"><strong>❓ Follow-Up Drill:</strong> {escape_html(fb["follow_up_question"])}</div>', unsafe_allow_html=True)
+                with ins_col3:
+                    st.markdown('<div style="font-size:14px;font-weight:700;color:var(--accent-light);margin-bottom:8px;">🚀 Better Answer Strategy</div>', unsafe_allow_html=True)
+                    strategy_text = _clean_feedback_text(fb.get("better_strategy"))
+                    if strategy_text:
+                        st.markdown(f'<div class="feedback-item feedback-improvement">{escape_html(strategy_text)}</div>', unsafe_allow_html=True)
+                    if _clean_feedback_text(fb.get("follow_up_question")):
+                        st.markdown(f'<div class="feedback-item feedback-improvement"><strong>❓ Follow-Up Drill:</strong> {escape_html(fb["follow_up_question"])}</div>', unsafe_allow_html=True)
+
+                improvement_items = _clean_feedback_list(fb.get("improvements"))
+                if improvement_items:
+                    st.markdown('<div style="font-size:14px;font-weight:700;color:var(--accent-light);margin-top:12px;margin-bottom:8px;">🔧 Actionable Improvements</div>', unsafe_allow_html=True)
+                    for imp in improvement_items:
+                        st.markdown(f'<div class="feedback-item feedback-improvement">{escape_html(imp)}</div>', unsafe_allow_html=True)
 
         # ── Stepper Navigation Buttons ───────────────────────────────────────
         st.markdown('<hr class="styled-divider">', unsafe_allow_html=True)

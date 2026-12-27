@@ -19,6 +19,54 @@ from app.services.scoring_service import compute_star_overall_score, validate_sc
 # JSON schema (without anyOf string fallback) to Gemini structured outputs.
 CanonicalScore = Annotated[Decimal, WithJsonSchema({"type": "number"})]
 
+REQUIRED_FEEDBACK_STRING_FIELDS: tuple[str, ...] = (
+    "summary",
+    "interviewer_verdict",
+    "better_strategy",
+    "follow_up_question",
+)
+REQUIRED_FEEDBACK_LIST_FIELDS: tuple[str, ...] = (
+    "strengths",
+    "weaknesses",
+    "improvements",
+    "what_was_missing",
+)
+
+
+def validate_feedback_string(value: Any, *, field_name: str) -> str:
+    """Strictly require a non-blank string (not literal 'None') without type coercion."""
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name} must be a string; got {type(value).__name__}.")
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError(f"{field_name} must not be blank.")
+    if cleaned.lower() == "none":
+        raise ValueError(f"{field_name} must not be the literal string 'None'.")
+    return cleaned
+
+
+def validate_feedback_string_list(value: Any, *, field_name: str) -> list[str]:
+    """Strictly require a list of non-blank, non-'None' strings without coercion (empty list allowed)."""
+    if not isinstance(value, list):
+        raise ValueError(f"{field_name} must be a list of strings; got {type(value).__name__}.")
+    return [validate_feedback_string(item, field_name=f"{field_name}[{idx}]") for idx, item in enumerate(value)]
+
+
+def validate_feedback_metadata(data: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate all required structured feedback text and list fields without defaults or coercion."""
+    if not isinstance(data, Mapping):
+        raise ValueError(f"Feedback data must be a mapping; got {type(data).__name__}.")
+    validated: dict[str, Any] = {}
+    for key in REQUIRED_FEEDBACK_STRING_FIELDS:
+        if key not in data:
+            raise ValueError(f"Missing required feedback field: {key}.")
+        validated[key] = validate_feedback_string(data[key], field_name=key)
+    for key in REQUIRED_FEEDBACK_LIST_FIELDS:
+        if key not in data:
+            raise ValueError(f"Missing required feedback field: {key}.")
+        validated[key] = validate_feedback_string_list(data[key], field_name=key)
+    return validated
+
 
 class QuestionList(BaseModel):
     """Schema representing generated interview questions tailored to role, skills, and resume."""
@@ -73,22 +121,42 @@ class FeedbackReport(BaseModel):
     improvements: list[str] = Field(
         description="List of actionable suggestions for the candidate to improve their answer."
     )
-    interviewer_verdict: str | None = Field(
-        default="Solid attempt with constructive growth areas.",
+    interviewer_verdict: str = Field(
         description="A 1-2 sentence candid interviewer verdict summarizing candidate depth and hire signal."
     )
-    what_was_missing: list[str] | None = Field(
-        default_factory=list,
+    what_was_missing: list[str] = Field(
         description="Key technical details, trade-offs, or edge cases that were missing from the candidate's response."
     )
-    better_strategy: str | None = Field(
-        default="Structure the answer using an architectural overview followed by specific trade-offs and concrete examples.",
+    better_strategy: str = Field(
         description="Actionable advice on how to formulate an ideal 10/10 answer for this specific question."
     )
-    follow_up_question: str | None = Field(
-        default="How would your approach change if data volume or concurrency increased by an order of magnitude?",
+    follow_up_question: str = Field(
         description="A realistic technical drill-down or edge-case follow-up question the interviewer would ask next."
     )
+
+    @field_validator(
+        "summary",
+        "interviewer_verdict",
+        "better_strategy",
+        "follow_up_question",
+        mode="before",
+    )
+    @classmethod
+    def _validate_required_string(cls, value: Any, info: ValidationInfo) -> str:
+        """Reject null, non-string, and blank feedback strings."""
+        return validate_feedback_string(value, field_name=info.field_name or "field")
+
+    @field_validator(
+        "strengths",
+        "weaknesses",
+        "improvements",
+        "what_was_missing",
+        mode="before",
+    )
+    @classmethod
+    def _validate_string_list(cls, value: Any, info: ValidationInfo) -> list[str]:
+        """Reject null, non-list, and non-string/blank elements while allowing empty lists."""
+        return validate_feedback_string_list(value, field_name=info.field_name or "field")
 
 
 class ResumeAnalysisSchema(BaseModel):

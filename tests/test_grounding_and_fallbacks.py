@@ -92,9 +92,11 @@ class TestLLMFallbacksAndFailureModes:
         star = STARCoachService.evaluate_star("Tell me about a time you led a team.", "I organized the agile sprints...")
         assert isinstance(star, dict) and 0 <= star["overall_score"] <= 10
 
-        # 7. Feedback Evaluation
+        # 7. Feedback Evaluation (never fabricates heuristic scores offline)
         fb = evaluate_answer("What is Python?", "A programming language.", "Software Engineer")
-        assert isinstance(fb, dict) and 0 <= fb["technical_score"] <= 10
+        assert isinstance(fb, dict)
+        assert fb["evaluation_source"] == "unavailable"
+        assert fb["technical_score"] is None
 
     @patch("app.services.llm_service.is_live_client_ready", return_value=True)
     @patch("app.services.llm_service.client")
@@ -140,10 +142,10 @@ class TestLLMFallbacksAndFailureModes:
 
     @patch("app.services.feedback_service.is_live_client_ready", return_value=True)
     @patch("app.services.feedback_service.client")
-    def test_feedback_malformed_and_incomplete_gemini_responses_fall_back(
+    def test_feedback_malformed_and_incomplete_gemini_responses_return_unavailable(
         self, mock_client, _mock_ready, caplog
     ):
-        """Malformed JSON or missing required dimensions trigger validation warning and safe fallback."""
+        """Malformed JSON or missing required dimensions log validation warning and return unavailable."""
         mock_response = MagicMock()
         mock_response.text = '{"technical_score": 8, "communication_score": 7, "summary": "Incomplete"}'
         mock_client.models.generate_content.return_value = mock_response
@@ -152,10 +154,23 @@ class TestLLMFallbacksAndFailureModes:
             result = evaluate_answer("Explain caching.", "Redis caches hot reads.", "Backend Engineer")
 
         assert "schema/score validation" in caplog.text.lower()
+        assert result["evaluation_source"] == "unavailable"
+        assert result["error_code"] == "invalid_response"
         for dim in SCORING_DIMENSIONS:
-            assert dim in result
-            assert type(result[dim]) is float
-            assert 0.0 <= result[dim] <= 10.0
+            assert result[dim] is None
+
+        bad_json = MagicMock()
+        bad_json.text = "{not valid json"
+        mock_client.models.generate_content.return_value = bad_json
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="app.services.feedback_service"):
+            bad_result = evaluate_answer("Explain caching.", "Redis caches hot reads.", "Backend Engineer")
+
+        assert "schema/score validation" in caplog.text.lower()
+        assert bad_result["evaluation_source"] == "unavailable"
+        assert bad_result["error_code"] == "invalid_response"
+        for dim in SCORING_DIMENSIONS:
+            assert bad_result[dim] is None
 
     @patch("app.services.llm_service.is_live_client_ready", return_value=True)
     @patch("app.services.llm_service.client")
