@@ -195,7 +195,7 @@ def test_ui_pages_enforce_stage4_consistency_contracts():
     assert 'y=["Overall", "Technical", "Problem Solving", "Communication", "Confidence", "Relevance"]' in dashboard
     assert "Confidence: <strong>{q_eval.confidence_score}/10</strong>" in dashboard
     assert "N/A (Legacy 4-dim)" in dashboard
-    assert "get_canonical_score_color(interview.overall_score, scale=10, places=1)" in dashboard
+    assert "_get_status_badge_color(interview.recommendation_status)" in dashboard
     assert "stored_overall_score=interview.overall_score" in dashboard
     assert "stored_status=interview.recommendation_status" in dashboard
     assert "scoring_version=interview.scoring_version" in dashboard

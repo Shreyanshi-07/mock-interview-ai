@@ -61,7 +61,8 @@ html, body, [class*="css"] {
 
 st.markdown(DESIGN_CSS, unsafe_allow_html=True)
 
-if not st.session_state.get("logged_in", False):
+if not AuthService.has_valid_session():
+    AuthService.clear_invalid_auth_state()
     st.markdown('<h1 style="text-align: center; color: var(--accent-light); margin-top: 50px;">AI Career Coach SaaS</h1>', unsafe_allow_html=True)
     st.markdown('<p style="text-align: center; color: var(--text-muted); margin-bottom: 40px;">Welcome back. Please log in or register.</p>', unsafe_allow_html=True)
 

@@ -1,3 +1,7 @@
+import hashlib
+import json
+import logging
+
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -11,8 +15,43 @@ from app.repository.star_repository import STARRepository
 from app.services.analytics_service import AnalyticsService
 from app.services.auth_service import AuthService
 from app.services.report_service import generate_report
-from app.services.scoring_service import get_score_color as get_canonical_score_color
+from app.services.scoring_service import (
+    COLOR_GOOD,
+    COLOR_HOLD,
+    COLOR_LOW,
+    COLOR_STRONG,
+)
 from app.services.security_utils import escape_html
+
+logger = logging.getLogger(__name__)
+
+_VERDICT_BADGE_COLORS = {
+    "STRONG HIRE": COLOR_STRONG,
+    "HIRE": COLOR_GOOD,
+    "HOLD": COLOR_HOLD,
+    "NO HIRE": COLOR_LOW,
+}
+_LEGACY_UNKNOWN_STATUS_COLOR = "#64748B"
+
+
+def _get_status_badge_color(recommendation_status: str | None) -> str:
+    """Derive badge color from the stored verdict, matching PDF conventions."""
+    normalized = (recommendation_status or "").strip().upper()
+    return _VERDICT_BADGE_COLORS.get(normalized, _LEGACY_UNKNOWN_STATUS_COLOR)
+
+
+def _compute_pdf_fingerprint(interview, feedbacks: list[dict]) -> str:
+    """Build a deterministic fingerprint so cached PDFs invalidate on any data change."""
+    payload = {
+        "id": interview.id,
+        "role": interview.role,
+        "overall_score": interview.overall_score,
+        "recommendation_status": interview.recommendation_status,
+        "scoring_version": interview.scoring_version,
+        "feedbacks": feedbacks,
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 # ── Authentication guard ───────────────────────────────────────────────────────
 AuthService.require_auth()
@@ -46,9 +85,10 @@ try:
         all_stars = star_repo.get_all_for_user(user_id=user_id)
         all_resumes = resume_repo.get_all_for_user(user_id=user_id)
         all_jobs = job_repo.get_all_for_user(user_id=user_id)
-except Exception as e:
-    st.error(f"Error loading candidate records: {e}")
-    all_interviews, all_stars, all_resumes, all_jobs = [], [], [], []
+except Exception:
+    logger.exception("Dashboard: failed to load candidate records for user_id=%s", user_id)
+    st.error("Unable to load your dashboard records right now. Please refresh and try again.")
+    st.stop()
 
 # ── Check Data Presence ───────────────────────────────────────────────────────
 has_interviews = len(all_interviews) > 0
@@ -100,7 +140,7 @@ def _render_star_summary_card(star_evals: list) -> None:
         <div class="glass-card" style="padding:20px;">
             <div style="font-size:13px; font-weight:700; color:var(--accent-light); text-transform:uppercase; margin-bottom:12px;">Behavioral STAR Bank</div>
             <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                <span style="color:var(--text-muted);">Average STAR Score:</span>
+                <span style="color:var(--text-muted);">Average STAR Score (All-Time):</span>
                 <strong>{star_sum['avg_score']}/10</strong>
             </div>
             <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
@@ -187,6 +227,7 @@ else:
         st.markdown(f"""
         <div class="glass-card" style="text-align:center; padding:28px 20px; border-left: 5px solid {r_color};">
             <div style="font-size:12px; font-weight:700; color:var(--text-muted); text-transform:uppercase; letter-spacing:1px; margin-bottom:6px;">Interview Readiness Index</div>
+            <div style="font-size:11px; color:var(--text-muted); margin-bottom:8px;">Last 5 Sessions</div>
             <div style="font-size:56px; font-weight:900; color:{r_color}; line-height:1;">{r_score}<span style="font-size:18px; color:var(--text-muted);">/100</span></div>
             <div style="margin-top:10px;">
                 <span class="status-badge" style="background:{r_color}22; color:{r_color}; border:1px solid {r_color}; font-size:11px; padding:4px 14px;">{escape_html(r_tier)}</span>
@@ -220,7 +261,7 @@ else:
         calibration_html += '<div style=\"font-size:14px; font-weight:700; color:var(--text-primary); margin-bottom:14px;\">Readiness Calibration Breakdown</div>'
         calibration_html += '<div style=\"margin-bottom:12px;\">'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += f'<span style=\"color:var(--text-muted);">Technical Screening Calibration (Weight {tech_weight_pct}%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Technical Screening Calibration (Weight {tech_weight_pct}% • Last 5 Sessions)</span>'
         calibration_html += f'<span style=\"color:{tech_bar_color};">{tech_comp}/100</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -228,7 +269,7 @@ else:
         calibration_html += '</div></div>'
         calibration_html += '<div style=\"margin-bottom:12px;\">'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += f'<span style=\"color:var(--text-muted);">Behavioral STAR Mastery (Weight {star_weight_pct}%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Behavioral STAR Mastery (Weight {star_weight_pct}% • Last 5 Stories)</span>'
         calibration_html += f'<span style=\"color:{star_bar_color};">{star_label}</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -236,7 +277,7 @@ else:
         calibration_html += '</div></div>'
         calibration_html += '<div>'
         calibration_html += '<div style=\"display:flex; justify-content:space-between; font-size:13px; font-weight:600; margin-bottom:4px;\">'
-        calibration_html += f'<span style=\"color:var(--text-muted);">Resume ATS &amp; Job Match Alignment (Weight {career_weight_pct}%)</span>'
+        calibration_html += f'<span style=\"color:var(--text-muted);">Resume ATS &amp; Job Match Alignment (Weight {career_weight_pct}% • Latest)</span>'
         calibration_html += f'<span style=\"color:{career_bar_color};">{career_label}</span>'
         calibration_html += '</div>'
         calibration_html += '<div class=\"score-bar-track\" style=\"height:6px;\">'
@@ -247,6 +288,7 @@ else:
 
     # ── 2. COMPETENCY SCORECARD ───────────────────────────────────────────────
     st.markdown('<div class="section-header"><span>🏆</span> Core Competency Scorecard</div>', unsafe_allow_html=True)
+    st.caption("Latest session score vs. previous session (Behavioral / STAR reflects latest saved story).")
     scorecard = AnalyticsService.get_competency_scorecard(all_interviews, all_stars)
 
     sc_cols = st.columns(len(scorecard))
@@ -305,6 +347,7 @@ else:
 
     # ── 4. STRENGTHS & WEAKNESSES DIAGNOSTICS (2 COLUMNS) ─────────────────────
     st.markdown("<br>", unsafe_allow_html=True)
+    st.caption("Strengths and priority areas reflect your latest session scorecard.")
     sw_data = AnalyticsService.get_identified_strengths_and_weaknesses(all_interviews, all_stars)
 
     col_str, col_weak = st.columns(2)
@@ -374,7 +417,7 @@ else:
                     <strong>{f"{ats:.0f}/100" if ats is not None else "N/A"}</strong>
                 </div>
                 <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                    <span style="color:var(--text-muted);">Target Job Match:</span>
+                    <span style="color:var(--text-muted);">Latest Job Match:</span>
                     <strong>{f"{jm:.0f}%" if jm is not None else "N/A"}</strong>
                 </div>
                 <div style="margin-top:8px;">
@@ -400,7 +443,7 @@ else:
     for interview in all_interviews:
         try:
             date_str = interview.timestamp.strftime("%b %d, %Y • %H:%M")
-            status_color = get_canonical_score_color(interview.overall_score, scale=10, places=1)
+            status_color = _get_status_badge_color(interview.recommendation_status)
             is_legacy_4_dim = interview.scoring_version == SCORING_VERSION_LEGACY_4DIM
 
             with st.expander(f"🎯 {interview.role} ({interview.difficulty}) — Score: {interview.overall_score}/10 — {date_str}"):
@@ -461,31 +504,45 @@ else:
                         feedbacks_reconstructed.append(fb_entry)
 
                     if feedbacks_reconstructed:
-                        pdf_buf = generate_report(
-                            feedbacks_reconstructed,
-                            interview.role,
-                            stored_overall_score=interview.overall_score,
-                            stored_status=interview.recommendation_status,
-                            scoring_version=interview.scoring_version,
-                        )
-                        st.download_button(
-                            label=f"📥 Download PDF Report ({interview.role} - {interview.session_id[:6]})",
-                            data=pdf_buf.getvalue(),
-                            file_name=f"report_{interview.session_id[:8]}.pdf",
-                            mime="application/pdf",
-                            key=f"dl_rep_{interview.id}"
-                        )
-                except Exception as pdf_err:
-                    st.caption(f"PDF compilation note: {pdf_err}")
+                        fingerprint = _compute_pdf_fingerprint(interview, feedbacks_reconstructed)
+                        pdf_cache_key = f"dashboard_pdf_{interview.id}"
+                        cached_pdf = st.session_state.get(pdf_cache_key)
+                        if cached_pdf and cached_pdf.get("fingerprint") == fingerprint:
+                            st.download_button(
+                                label=f"📥 Download PDF Report ({interview.role} - {interview.session_id[:6]})",
+                                data=cached_pdf["data"],
+                                file_name=f"report_{interview.session_id[:8]}.pdf",
+                                mime="application/pdf",
+                                key=f"dl_rep_{interview.id}",
+                            )
+                        elif st.button(
+                            f"📄 Prepare PDF Report ({interview.role} - {interview.session_id[:6]})",
+                            key=f"prep_rep_{interview.id}",
+                        ):
+                            pdf_buf = generate_report(
+                                feedbacks_reconstructed,
+                                interview.role,
+                                stored_overall_score=interview.overall_score,
+                                stored_status=interview.recommendation_status,
+                                scoring_version=interview.scoring_version,
+                            )
+                            pdf_bytes = pdf_buf.getvalue()
+                            st.session_state[pdf_cache_key] = {
+                                "fingerprint": fingerprint,
+                                "data": pdf_bytes,
+                            }
+                            st.rerun()
+                except Exception:
+                    logger.exception(
+                        "Dashboard: failed to compile PDF report for interview_id=%s",
+                        getattr(interview, "id", "?"),
+                    )
+                    st.warning("Unable to generate the PDF report right now. Please try again later.")
 
-        except Exception as session_err:
-            import logging
-            import traceback
-            logging.error(
-                "Dashboard: failed to render historical interview record id=%s: %s\n%s",
-                getattr(interview, 'id', '?'),
-                session_err,
-                traceback.format_exc()
+        except Exception:
+            logger.exception(
+                "Dashboard: failed to render historical interview record id=%s",
+                getattr(interview, "id", "?"),
             )
             st.warning(
                 "Unable to load historical interview details for one session. "
