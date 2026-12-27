@@ -1,0 +1,55 @@
+# ── Python runtime artifacts ──────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.pyc
+*.pyo
+*.pyd
+*.so
+
+# ── Virtual environments ───────────────────────────────────────────────────────
+venv/
+.venv/
+env/
+ENV/
+
+# ── Secrets & local configuration ─────────────────────────────────────────────
+# NEVER bake .env into the image — pass secrets via environment variables or
+# Docker secrets at runtime.
+.env
+.env.local
+.env.*.local
+
+# ── Database files ─────────────────────────────────────────────────────────────
+# SQLite databases are mounted as persistent volumes at runtime.
+# Including them in the image would silently freeze stale data into layers.
+data/
+*.db
+*.sqlite
+*.sqlite3
+
+# ── Test & coverage artefacts ──────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+
+# ── Development tooling ────────────────────────────────────────────────────────
+.git/
+.github/
+.devcontainer/
+
+# ── IDE & OS specific ─────────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# ── Generated assets ──────────────────────────────────────────────────────────
+*.pdf
+radar_chart.png
+interview_report.pdf
+temp_radar_*.png
+assets/

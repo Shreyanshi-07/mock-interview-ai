@@ -1,0 +1,69 @@
+[tool.ruff]
+# Target the Python version we actually test and ship
+target-version = "py311"
+line-length = 120
+
+[tool.ruff.lint]
+# Active rule categories:
+#   E/W  – pycodestyle errors & warnings
+#   F    – Pyflakes (unused imports, undefined names)
+#   I    – isort (import ordering)
+#   UP   – pyupgrade (modern Python idioms)
+#   B    – flake8-bugbear (likely bugs)
+#   SIM  – flake8-simplify
+#   RUF  – Ruff-native rules
+select = ["E", "W", "F", "I", "UP", "B", "SIM", "RUF"]
+
+ignore = [
+    # BLE001 – Catching broad `Exception` is intentional in Streamlit UI pages and LLM call
+    # wrappers where we must recover gracefully rather than crash the whole page.
+    "BLE001",
+    # C408 – `dict()` vs `{}`: no semantic difference; not worth the churn in chart configs.
+    "C408",
+    # SIM102 – Nested `if` is sometimes clearer than a compound condition in UI guard code.
+    "SIM102",
+    # SIM117 – Nested `with` blocks are acceptable in Streamlit's column/container pattern.
+    "SIM117",
+    # DTZ003/DTZ005 – utcnow() is used for timezone-naive SQLite timestamps deliberately;
+    # switching to timezone-aware datetimes would require a DB migration out of scope here.
+    "DTZ003",
+    "DTZ005",
+    # FURB192 – max(sorted(...)) refactor is stylistic, not a correctness issue.
+    "FURB192",
+    # RUF046 – int(round(...)) is clearer in score computation contexts.
+    "RUF046",
+    # S110 – try/except/pass in JSON parsing fallbacks is intentional.
+    "S110",
+]
+
+[tool.ruff.lint.isort]
+# Group first-party imports under our app namespace
+known-first-party = ["app"]
+
+[tool.ruff.lint.per-file-ignores]
+# report_service contains multi-column PDF layout strings that cannot be split
+"app/services/report_service.py" = ["E501"]
+# Tests use long assertion strings and mock data that are clearer un-wrapped
+"tests/*" = ["E501"]
+# Streamlit pages: long HTML strings, E402 because imports follow require_auth(), RUF003/5 in UI strings
+"app/pages/*" = ["E501", "E402", "RUF003", "RUF005"]
+# Services with long LLM prompt strings or score computation lines
+"app/services/star_coach_service.py" = ["E501"]
+"app/services/roadmap_service.py" = ["E501"]
+"app/services/schemas.py" = ["E501"]
+"app/services/resume_analyzer_service.py" = ["E501"]
+"app/services/llm_service.py" = ["E501"]
+"app/services/recruiter_service.py" = ["E501"]
+"app/services/analytics_service.py" = ["E501"]
+"app/services/feedback_service.py" = ["E501"]
+"app/services/job_match_service.py" = ["E501"]
+# chart_service has long PDF layout dicts and an en-dash in comment
+"app/services/chart_service.py" = ["E501", "RUF003"]
+"app/repository/job_match_repository.py" = ["E501"]
+"main.py" = ["E501"]
+# E402: SQLAlchemy event listener imports must follow engine creation
+"app/database/connection.py" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"

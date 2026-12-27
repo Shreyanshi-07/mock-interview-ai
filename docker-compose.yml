@@ -1,0 +1,62 @@
+# docker-compose.yml
+# ──────────────────────────────────────────────────────────────────────────────
+# Local development & demo convenience wrapper.
+#
+# Database decision: SQLite with a named Docker volume (Option A).
+# Rationale: The project currently uses SQLite, which is perfectly adequate for
+# a single-instance deployment. Introducing PostgreSQL at this stage would add
+# ops complexity with no benefit. A named volume (`mock_interview_data`) gives
+# persistent storage across container restarts WITHOUT baking the DB into the
+# image layer. Rebuilding the container image does NOT destroy existing data
+# because the volume lifecycle is independent of the container lifecycle.
+#
+# To start:   docker compose up
+# To rebuild: docker compose up --build
+# To reset DB: docker compose down -v   (WARNING: destroys all interview data)
+# ──────────────────────────────────────────────────────────────────────────────
+version: "3.9"
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: mock-interview-ai:local
+
+    ports:
+      - "8501:8501"
+
+    # ── Environment ────────────────────────────────────────────────────────────
+    # Sensitive values (GEMINI_API_KEY) must be set in a local .env file.
+    # The .env file is listed in .dockerignore and .gitignore and is NEVER
+    # committed. Provide .env.example to help developers get started.
+    env_file:
+      - .env           # local secrets — not committed
+    environment:
+      # SQLite path inside the container — must match the volume mount below
+      DATABASE_URL: "sqlite:////app/data/interviews.db"
+      # Set USE_MOCK_DATA=True to run without a real Gemini API key
+      USE_MOCK_DATA: "${USE_MOCK_DATA:-False}"
+      STREAMLIT_SERVER_HEADLESS: "true"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
+
+    # ── Persistent SQLite volume ───────────────────────────────────────────────
+    volumes:
+      - mock_interview_data:/app/data
+
+    # ── Health check ───────────────────────────────────────────────────────────
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+    restart: unless-stopped
+
+volumes:
+  # Named volume for SQLite database persistence.
+  # This survives `docker compose restart` and `docker compose up --build`.
+  # It is only destroyed by `docker compose down -v`.
+  mock_interview_data:

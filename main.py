@@ -1,379 +1,121 @@
 import streamlit as st
-import time
-from app.constants import INTERVIEW_ROLES, DIFFICULTY_LEVELS, TIMER_OPTIONS
 
-from app.services.report_service import (
-    generate_report
-)
-from app.services.resume_service import (
-    extract_text_from_pdf
-)
+from app.repository.interview_repository import InterviewRepository
+from app.services.auth_service import AuthService
 
-from app.services.llm_service import (
-    generate_interview_questions
-)
-from app.services.chart_service import (
-    create_radar_chart
-)
-from app.services.feedback_service import (
-    evaluate_answer
-)
-from app.services.skill_service import (
-    extract_skills
-)
+# Auto-initialize database tables on app start
+InterviewRepository.create_tables()
 
 st.set_page_config(
-    page_title="Mock Interview AI",
+    page_title="AI Career Coach",
     page_icon="🎯",
-    layout="wide"
+    layout="wide",
 )
 
-st.markdown(
-    """
-    <h1 style='
-        font-size:48px;
-        font-weight:700;
-        color:#F8F9F9;
-        margin-bottom:0;
-    '>
-        Mock Interview AI
-    </h1>
-    """,
-    unsafe_allow_html=True
-)
-st.markdown(
-    """
-    <p style='
-        font-size:18px;
-        color:#D5D8DC;
-        margin-top:0;
-        margin-bottom:10px;
-    '>
-        AI-powered interview preparation platform
-        with intelligent evaluation analytics.
-    </p>
-    """,
-    unsafe_allow_html=True
-)
-st.markdown("""
+DESIGN_CSS = """
 <style>
-hr {
-    margin-top: 10px;
-    margin-bottom: 10px;
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+
+:root {
+    --bg-primary:    #0F172A;
+    --bg-card:       #1E293B;
+    --bg-card-hover: #334155;
+    --accent:        #6366F1;
+    --accent-light:  #818CF8;
+    --success:       #10B981;
+    --warning:       #F59E0B;
+    --danger:        #EF4444;
+    --rose:          #F43F5E;
+    --text-primary:  #F1F5F9;
+    --text-muted:    #94A3B8;
+    --border-subtle: rgba(255,255,255,0.08);
+    --glass-bg:      rgba(30, 41, 59, 0.7);
+    --glass-border:  rgba(255,255,255,0.10);
+}
+
+html, body, [class*="css"] {
+    font-family: 'Inter', sans-serif !important;
+    color: var(--text-primary) !important;
+}
+
+.stApp {
+    background: linear-gradient(145deg, #0F172A 0%, #1a1f3a 50%, #0F172A 100%) !important;
+}
+
+.glass-card {
+    background: var(--glass-bg);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid var(--glass-border);
+    border-radius: 16px;
+    padding: 24px;
+    margin-bottom: 16px;
+    transition: all 0.25s ease;
+}
+.glass-card:hover {
+    border-color: rgba(99,102,241,0.3);
+    box-shadow: 0 8px 32px rgba(99,102,241,0.08);
 }
 </style>
-""", unsafe_allow_html=True)
-st.divider()
-
-
-st.sidebar.title("Mock Interview AI")
-
-st.sidebar.markdown(
-    """
-    ## Platform Features
-
-    ✅ Resume Analysis
-
-    ✅ AI Question Generation
-
-    ✅ Adaptive Difficulty Levels
-
-    ✅ AI-Powered Evaluation
-
-    ✅ Analytics Dashboard
-
-    ✅ Executive PDF Reports
-    """
-)
-
-
-role = st.selectbox("Select Interview Role", INTERVIEW_ROLES)
-
-difficulty = st.selectbox(
-    "Select Difficulty Level",
-    DIFFICULTY_LEVELS
-)
-
-timer_minutes = st.selectbox(
-    "Interview Timer (Minutes)",
-    TIMER_OPTIONS
-)
-
-
-uploaded_file = st.file_uploader(
-    "Upload your resume (PDF only)",
-    type=["pdf"]
-)
-
-
-if "questions" not in st.session_state:
-    st.session_state.questions = None
-
-if "start_time" not in st.session_state:
-
-    st.session_state.start_time = None
-
-if uploaded_file is not None:
-    try:
-        extracted_text = extract_text_from_pdf(uploaded_file)
-        
-        if not extracted_text or len(extracted_text.strip()) < 50:
-            st.error("⚠️ Could not extract meaningful text from the PDF. Please make sure it's a valid resume.")
-            st.stop()
-            
-    except Exception as e:
-        st.error(f"⚠️ Error reading PDF: {str(e)}")
-        st.stop()
-    skills = extract_skills(
-        extracted_text
-)
-    with st.expander(
-        "View Extracted Resume Text"
-    ):
-
-        st.code(
-            extracted_text[:1500]
-)
-    if skills:
-
-        st.subheader(
-        "Detected Skills"
-    )
-
-        st.success(
-        ", ".join(skills)
-    )
-
-    if st.button("Generate Interview Questions"):
-        try:
-            with st.spinner("🤖 Analyzing your resume and generating questions..."):
-                st.session_state.questions = generate_interview_questions(
-                    extracted_text,
-                    role,
-                    skills,
-                    difficulty
-                )
-                st.session_state.start_time = time.time()
-                st.success("Questions generated successfully!")
-        except Exception as e:
-            st.error(f"⚠️ Failed to generate questions: {str(e)}")
-            st.error("Please check your API key in the .env file")
-            
-
-            st.session_state.start_time = (
-            time.time()
-    )
-
-    if st.session_state.questions:
-
-        for index, question in enumerate(
-            st.session_state.questions
-        ):
-            if st.session_state.start_time:
-                elapsed_time = (
-                time.time()
-            -   st.session_state.start_time
-)
-
-            remaining_time = max(
-            0,
-            timer_minutes * 60 - int(elapsed_time)
-)
-
-            minutes = remaining_time // 60
-
-            seconds = remaining_time % 60
-
-            st.warning(
-            f"⏳ Time Remaining: {minutes:02}:{seconds:02}"
-)
-            feedback_key = (
-                f"feedback_{index}"
-            )
-
-            st.markdown(
-                f"### Question {index + 1}"
-            )
-
-            st.info(question)
-
-            answer = st.text_area(
-                f"Your Answer for Question {index + 1}",
-                key=f"answer_{index}"
-            )
-
-            if st.button(
-                f"Evaluate Question {index + 1}",
-                key=f"button_{index}"
-            ):
-
-                st.session_state[
-                    feedback_key
-                ] = evaluate_answer(
-                    question,
-                    answer,
-                    role
-                )
-
-            if feedback_key in st.session_state:
-
-                st.subheader(
-                    "AI Feedback Dashboard"
-                )
-
-                col1, col2 = st.columns(2)
-
-                with col1:
-
-                    st.markdown(
-                            f"""
-                        <div style="
-                            background-color:#1F618D;
-                            padding:20px;
-                            border-radius:15px;
-                            text-align:center;
-                            color:white;
-                            margin-bottom:15px;
-                        ">
-                            <h3>Technical Knowledge</h3>
-                            <h1>
-                                {st.session_state[feedback_key]['technical_score']}/10
-                            </h1>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-                    st.markdown(
-                        f"""
-                        <div style="
-                            background-color:#117864;
-                            padding:20px;
-                            border-radius:15px;
-                            text-align:center;
-                            color:white;
-                        ">
-                            <h3>Problem Solving</h3>
-                            <h1>
-                                {st.session_state[feedback_key]['problem_solving']}/10
-                            </h1>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-                with col2:
-
-                    st.markdown(
-                        f"""
-                        <div style="
-                            background-color:#7D3C98;
-                            padding:20px;
-                            border-radius:15px;
-                            text-align:center;
-                            color:white;
-                            margin-bottom:15px;
-                        ">
-                            <h3>Communication</h3>
-                            <h1>
-                                {st.session_state[feedback_key]['communication_score']}/10
-                            </h1>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-
-                    st.markdown(
-                        f"""
-                        <div style="
-                            background-color:#CA6F1E;
-                            padding:20px;
-                            border-radius:15px;
-                            text-align:center;
-                            color:white;
-                        ">
-                            <h3>Confidence</h3>
-                            <h1>
-                                {st.session_state[feedback_key]['confidence']}/10
-                            </h1>
-                        </div>
-                        """,
-                        unsafe_allow_html=True
-                    )
-                    chart = create_radar_chart(
-                            st.session_state[
-                                feedback_key
-                        ]
-                    )
-
-                    st.pyplot(chart)
-                st.subheader("Strengths")
-
-                for strength in st.session_state[
-                    feedback_key
-                ]["strengths"]:
-
-                    st.success(strength)
-
-                st.subheader("Weaknesses")
-
-                for weakness in st.session_state[
-                    feedback_key
-                ]["weaknesses"]:
-
-                    st.error(weakness)
-
-                st.subheader(
-                    "Improvement Suggestions"
-                )
-
-                for improvement in st.session_state[
-                    feedback_key
-                ]["improvements"]:
-
-                    st.info(improvement)
-
-                st.divider()
-
-    latest_feedback = None
-
-    for index, question in enumerate(
-        st.session_state.questions or []
-        ):
-
-        feedback_key = (
-            f"feedback_{index}"
-        )
-
-        if feedback_key in st.session_state:
-
-            latest_feedback = (
-                st.session_state[
-                    feedback_key
-                ]
-            )
-
-    if latest_feedback:
-
-        st.subheader(
-            "Final Interview Report"
-        )
-
-        report_file = generate_report(
-            latest_feedback,
-            role
-        )
-
-        with open(
-            report_file,
-            "rb"
-        ) as pdf_file:
-
-            st.download_button(
-                label="Download Full Interview Report",
-                data=pdf_file,
-                file_name="interview_report.pdf",
-                mime="application/pdf"
-            )
-
-        st.divider()
+"""
+
+st.markdown(DESIGN_CSS, unsafe_allow_html=True)
+
+if not st.session_state.get("logged_in", False):
+    st.markdown('<h1 style="text-align: center; color: var(--accent-light); margin-top: 50px;">AI Career Coach SaaS</h1>', unsafe_allow_html=True)
+    st.markdown('<p style="text-align: center; color: var(--text-muted); margin-bottom: 40px;">Welcome back. Please log in or register.</p>', unsafe_allow_html=True)
+
+    col1, col2, col3 = st.columns([1, 2, 1])
+    with col2:
+        with st.container():
+            st.markdown('<div class="glass-card">', unsafe_allow_html=True)
+            tab1, tab2 = st.tabs(["Login", "Register"])
+
+            with tab1:
+                login_email = st.text_input("Email", key="log_email")
+                login_password = st.text_input("Password", type="password", key="log_pass")
+                if st.button("Log In", use_container_width=True):
+                    if AuthService.login(login_email, login_password):
+                        st.rerun()
+                    else:
+                        st.error("Invalid email or password.")
+
+            with tab2:
+                reg_email = st.text_input("Email", key="reg_email")
+                reg_password = st.text_input("Password", type="password", key="reg_pass")
+                if st.button("Register", use_container_width=True):
+                    if not reg_email or not reg_password:
+                        st.error("Please fill in all fields.")
+                    else:
+                        success, msg = AuthService.register(reg_email, reg_password)
+                        if success:
+                            st.success(msg)
+                            st.rerun()
+                        else:
+                            st.error(msg)
+            st.markdown('</div>', unsafe_allow_html=True)
+    st.stop()
+
+# --- Auth Guard Passed ---
+
+pg = st.navigation({
+    "Interview Practice": [
+        st.Page("app/pages/0_Dashboard.py", title="Performance Dashboard", icon="📊"),
+        st.Page("app/pages/1_Mock_Interview.py", title="Technical Mock Interview", icon="🎯"),
+        st.Page("app/pages/6_STAR_Coach.py", title="Behavioral STAR Coach", icon="⭐"),
+    ],
+    "Career Suite": [
+        st.Page("app/pages/2_Resume_Analyzer.py", title="ATS Resume Analyzer", icon="📄"),
+        st.Page("app/pages/3_Job_Match.py", title="Job Match & Gap Analyzer", icon="🔍"),
+        st.Page("app/pages/4_Learning_Roadmap.py", title="Personalized Study Roadmap", icon="🗺️"),
+        st.Page("app/pages/5_AI_Recruiter.py", title="AI Recruiter Simulation", icon="🤖"),
+    ]
+})
+
+with st.sidebar:
+    st.markdown(f"**Logged in as:** {st.session_state.user_email}")
+    if st.button("Log Out"):
+        AuthService.logout()
+        st.rerun()
+
+pg.run()

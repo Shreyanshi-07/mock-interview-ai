@@ -1,0 +1,228 @@
+"""Comprehensive unit tests for Candidate Intelligence Analytics calculations, readiness scores,
+trend filtering, diagnostic weakness detection, and multi-user dashboard isolation.
+"""
+
+from datetime import datetime, timedelta
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from app.database.models import (
+    Base,
+    Interview,
+)
+from app.repository.interview_repository import InterviewRepository
+from app.repository.job_match_repository import JobMatchRepository
+from app.repository.resume_repository import ResumeRepository
+from app.repository.star_repository import STARRepository
+from app.repository.user_repository import UserRepository
+from app.services.analytics_service import AnalyticsService
+
+
+@pytest.fixture
+def db_session():
+    """Create isolated in-memory test database."""
+    engine = create_engine("sqlite:///:memory:", connect_args={"check_same_thread": False})
+    Base.metadata.create_all(bind=engine)
+    Session = sessionmaker(bind=engine)
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        Base.metadata.drop_all(bind=engine)
+
+
+@pytest.fixture
+def test_users(db_session):
+    """Create two test users for isolation tests."""
+    user_repo = UserRepository(db_session)
+    u1 = user_repo.create_user("alice@intel.com", "hash_alice")
+    u2 = user_repo.create_user("bob@intel.com", "hash_bob")
+    return u1, u2
+
+
+def test_readiness_calculation_empty_interviews():
+    """Verify that zero interviews returns an explicit insufficient data status."""
+    res = AnalyticsService.get_overall_interview_readiness(interviews=[])
+    assert res["status"] == "insufficient_data"
+    assert res["score"] is None
+    assert res["delta"] is None
+    assert "Complete at least 1" in res["message"]
+
+
+def test_readiness_calculation_single_and_multi_interview_with_weights(db_session, test_users):
+    """Verify composite readiness index weighting across Technical (60%), STAR (20%), and Career (20%)."""
+    u1, _ = test_users
+    int_repo = InterviewRepository(db_session)
+    star_repo = STARRepository(db_session)
+    res_repo = ResumeRepository(db_session)
+    job_repo = JobMatchRepository(db_session)
+
+    # 1. Technical Interview: score = 8.0/10 -> 80/100
+    int_repo.save_interview(
+        session_id="s1",
+        user_id=u1.id,
+        role="Backend Engineer",
+        difficulty="Intermediate",
+        resume_filename=None,
+        overall_score=8.0,
+        recommendation_status="HIRE",
+        questions_data=[]
+    )
+
+    interviews = int_repo.get_all_interviews(u1.id)
+
+    # Only technical available -> score should be 80
+    r_tech_only = AnalyticsService.get_overall_interview_readiness(interviews)
+    assert r_tech_only["score"] == 80
+    assert r_tech_only["tier"] == "Good Readiness (Mid-Level Tier)"
+
+    # 2. Add STAR evaluation: overall_score = 9/10 -> 90/100
+    star_repo.save_evaluation(
+        user_id=u1.id,
+        question="Q",
+        candidate_answer="A",
+        evaluation_result={"overall_score": 9, "situation_score": 9, "task_score": 9, "action_score": 9, "result_score": 9}
+    )
+    stars = star_repo.get_all_for_user(u1.id)
+
+    # 3. Add Career Match: ATS = 90.0, Job Match = 70.0 -> Career avg = 80.0
+    res_repo.save_analysis(u1.id, "r.pdf", 90.0, 90.0, "{}")
+    job_repo.save_analysis(u1.id, "r.pdf", "SWE", 70.0, "{}")
+    resumes = res_repo.get_all_for_user(u1.id)
+    jobs = job_repo.get_all_for_user(u1.id)
+
+    # Expected: 0.60 * 80 + 0.20 * 90 + 0.20 * 80 = 48 + 18 + 16 = 82
+    r_full = AnalyticsService.get_overall_interview_readiness(
+        interviews=interviews,
+        star_evals=stars,
+        job_matches=jobs,
+        resume_analyses=resumes
+    )
+    assert r_full["score"] == 82
+    assert r_full["technical_component"] == 80.0
+    assert r_full["star_component"] == 90.0
+    assert r_full["career_component"] == 80.0
+
+
+def test_competency_scorecard_and_trends(db_session, test_users):
+    """Verify scorecard computes current score, prior score, trends, and qualitative interpretations."""
+    u1, _ = test_users
+    int_repo = InterviewRepository(db_session)
+
+    # Interview 1 (older)
+    int_repo.save_interview(
+        session_id="s1",
+        user_id=u1.id,
+        role="Backend",
+        difficulty="Beginner",
+        resume_filename=None,
+        overall_score=6.0,
+        recommendation_status="HOLD",
+        questions_data=[{
+            "question": "Q", "answer": "A",
+            "technical_score": 6, "communication_score": 6, "problem_solving": 5, "confidence": 6, "relevance_score": 7,
+            "summary": "S", "strengths": [], "weaknesses": [], "improvements": []
+        }]
+    )
+
+    # Interview 2 (newer - improved problem solving to 9)
+    int_repo.save_interview(
+        session_id="s2",
+        user_id=u1.id,
+        role="Backend",
+        difficulty="Intermediate",
+        resume_filename=None,
+        overall_score=8.5,
+        recommendation_status="STRONG HIRE",
+        questions_data=[{
+            "question": "Q", "answer": "A",
+            "technical_score": 8, "communication_score": 8, "problem_solving": 9, "confidence": 8, "relevance_score": 9,
+            "summary": "S", "strengths": [], "weaknesses": [], "improvements": []
+        }]
+    )
+
+    interviews = int_repo.get_all_interviews(u1.id)
+    scorecard = AnalyticsService.get_competency_scorecard(interviews)
+
+    assert "Problem Solving" in scorecard
+    ps_data = scorecard["Problem Solving"]
+    assert ps_data["score"] == 90
+    assert ps_data["previous_score"] == 50
+    assert ps_data["trend"] == "+40 pts"
+    assert ps_data["eval_count"] == 2
+    assert "Consistently decomposes complexity" in ps_data["interpretation"]
+
+
+def test_longitudinal_trends_filtering():
+    """Verify time series extraction and date filtering."""
+    now = datetime.utcnow()
+    i_recent = Interview(
+        session_id="r1", user_id=1, timestamp=now - timedelta(days=2),
+        role="SWE", difficulty="Mid", overall_score=8.0, recommendation_status="HIRE",
+        avg_technical=8.0, avg_communication=8.0, avg_problem_solving=8.0, avg_confidence=8.0, avg_relevance=8.0
+    )
+    i_old = Interview(
+        session_id="o1", user_id=1, timestamp=now - timedelta(days=45),
+        role="SWE", difficulty="Mid", overall_score=5.0, recommendation_status="HOLD",
+        avg_technical=5.0, avg_communication=5.0, avg_problem_solving=5.0, avg_confidence=5.0, avg_relevance=5.0
+    )
+
+    all_data = [i_recent, i_old]
+
+    # 7-day filter should only return recent
+    t_7d = AnalyticsService.get_longitudinal_trends(all_data, period_days=7)
+    assert len(t_7d) == 1
+    assert t_7d[0]["Overall"] == 80.0
+
+    # 90-day filter should return both
+    t_90d = AnalyticsService.get_longitudinal_trends(all_data, period_days=90)
+    assert len(t_90d) == 2
+
+
+def test_next_best_practice_recommendations(db_session, test_users):
+    """Verify personalized recommendation engine accurately prescribes practice modules."""
+    u1, _ = test_users
+    int_repo = InterviewRepository(db_session)
+
+    # 1. Zero data -> suggests starting first mock interview
+    rec_empty = AnalyticsService.get_next_best_practice_recommendation([])
+    assert "Foundational Technical Screening" in rec_empty["focus_title"]
+
+    # 2. Technical interviews exist, but 0 STAR stories -> suggests STAR coach
+    int_repo.save_interview(
+        session_id="s1", user_id=u1.id, role="SWE", difficulty="Mid", resume_filename=None,
+        overall_score=7.0, recommendation_status="HIRE", questions_data=[]
+    )
+    interviews = int_repo.get_all_interviews(u1.id)
+    rec_star = AnalyticsService.get_next_best_practice_recommendation(interviews, star_evals=[])
+    assert "Behavioral STAR Calibration" in rec_star["focus_title"]
+    assert "6_STAR_Coach.py" in rec_star["target_page"]
+
+
+def test_dashboard_multi_user_isolation(db_session, test_users):
+    """Verify complete isolation between User A and User B dashboard analytics."""
+    u1, u2 = test_users
+    int_repo = InterviewRepository(db_session)
+
+    int_repo.save_interview(
+        session_id="u1_s", user_id=u1.id, role="Lead", difficulty="Hard", resume_filename=None,
+        overall_score=10.0, recommendation_status="STRONG HIRE", questions_data=[]
+    )
+
+    int_repo.save_interview(
+        session_id="u2_s", user_id=u2.id, role="Intern", difficulty="Easy", resume_filename=None,
+        overall_score=2.0, recommendation_status="NO HIRE", questions_data=[]
+    )
+
+    u1_ints = int_repo.get_all_interviews(u1.id)
+    u2_ints = int_repo.get_all_interviews(u2.id)
+
+    u1_readiness = AnalyticsService.get_overall_interview_readiness(u1_ints)
+    u2_readiness = AnalyticsService.get_overall_interview_readiness(u2_ints)
+
+    assert u1_readiness["score"] == 100
+    assert u2_readiness["score"] == 20
+    assert u1_readiness["score"] != u2_readiness["score"]

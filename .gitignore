@@ -1,34 +1,61 @@
-
-# Python
+# ── Python runtime ─────────────────────────────────────────────────────────────
 __pycache__/
 *.py[cod]
 *$py.class
 *.pyc
+*.pyo
+*.pyd
 *.so
 .Python
+
+# ── Virtual environments ────────────────────────────────────────────────────────
 env/
 venv/
+.venv/
+.venv-verify/
+.venv-*/
 ENV/
 build/
 dist/
 *.egg-info/
 
-# Environment variables
+
+# ── Databases & local state ────────────────────────────────────────────────────
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+*.db
+*.sqlite3
+*.sqlite
+
+# ── Testing & Coverage ─────────────────────────────────────────────────────────
+.pytest_cache/
+.coverage
+htmlcov/
+.coverage.*
+coverage.xml
+test_ci.db
+
+# ── Environment & Secrets — NEVER commit these ────────────────────────────────
 .env
 .env.local
+.env.*.local
 
-# Generated files
+# ── Generated reports & charts ─────────────────────────────────────────────────
 *.pdf
-*.png
 radar_chart.png
 interview_report.pdf
+temp_radar_*.png
 
-# IDE
+# ── IDE & Editor files ─────────────────────────────────────────────────────────
 .vscode/
 .idea/
 *.swp
 *.swo
 
-# OS
+# ── OS specific ────────────────────────────────────────────────────────────────
 .DS_Store
 Thumbs.db
+
+# ── Personal screenshots (keep project screenshots elsewhere trackable) ───────
+assets/Screenshots/Aditya Mishra/

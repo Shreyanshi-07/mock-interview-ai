@@ -8,10 +8,10 @@ def extract_text_from_pdf(
 ) -> str:
     """
     Extract text content from a PDF file.
-    
+
     Args:
         pdf_file: Uploaded PDF file object
-        
+
     Returns:
         Extracted text content as a string
     """

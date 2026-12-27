@@ -1,0 +1,17 @@
+# Development-only dependencies.
+# Install alongside runtime dependencies using the lockfiles:
+#   pip install -r requirements.lock -r requirements-dev.lock
+#
+# To regenerate lockfiles (requires uv):
+#   uv pip compile --universal --python-version 3.11 requirements.txt -o requirements.lock
+#   uv pip compile --universal --python-version 3.11 --constraint requirements.lock requirements-dev.txt -o requirements-dev.lock
+#
+# These are NOT installed in the Docker runtime image.
+# The Dockerfile installs only requirements.lock.
+
+# Testing framework & coverage
+pytest>=8.0.0,<10.0.0
+pytest-cov>=5.0.0,<8.0.0
+
+# Linting & formatting
+ruff>=0.6.0,<1.0.0

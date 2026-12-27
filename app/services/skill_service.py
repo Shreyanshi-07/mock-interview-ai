@@ -1,5 +1,4 @@
-from typing import List
-
+import re
 
 COMMON_SKILLS = [
     "Python",
@@ -26,13 +25,13 @@ COMMON_SKILLS = [
 
 def extract_skills(
     resume_text: str
-) -> List[str]:
+) -> list[str]:
     """
     Extract detected technical skills from resume text.
-    
+
     Args:
         resume_text: Extracted resume text content
-        
+
     Returns:
         List of detected skills
     """
@@ -41,7 +40,7 @@ def extract_skills(
 
     for skill in COMMON_SKILLS:
 
-        if skill.lower() in resume_text.lower():
+        if re.search(rf'\b{re.escape(skill)}\b', resume_text, re.IGNORECASE):
 
             detected_skills.append(skill)
 
