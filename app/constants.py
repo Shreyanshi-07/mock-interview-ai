@@ -19,13 +19,27 @@ DIFFICULTY_LEVELS = [
 # Timer options (in minutes)
 TIMER_OPTIONS = [1, 2, 5, 10]
 
-# Scoring dimensions
+# Canonical 5 scoring dimensions (equal weight)
 SCORING_DIMENSIONS = [
     "technical_score",
-    "problem_solving",
     "communication_score",
-    "confidence"
+    "problem_solving",
+    "confidence",
+    "relevance_score",
 ]
 
-# Maximum score for each dimension
+# Legacy 4 scoring dimensions (for records where relevance_score key is absent)
+LEGACY_SCORING_DIMENSIONS = [
+    "technical_score",
+    "communication_score",
+    "problem_solving",
+    "confidence",
+]
+
+# Scoring version markers (database migration deferred to a later stage)
+SCORING_VERSION_LEGACY_4DIM = "v1_4dim"
+SCORING_VERSION_5DIM = "v2_5dim"
+
+# Minimum and maximum score for each dimension
+MIN_SCORE = 0
 MAX_SCORE = 10
