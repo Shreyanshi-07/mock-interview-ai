@@ -11,6 +11,7 @@ from sqlalchemy.orm import sessionmaker
 from app.database.models import (
     Base,
     Interview,
+    STAREvaluation,
 )
 from app.repository.interview_repository import InterviewRepository
 from app.repository.job_match_repository import JobMatchRepository
@@ -200,6 +201,174 @@ def test_next_best_practice_recommendations(db_session, test_users):
     rec_star = AnalyticsService.get_next_best_practice_recommendation(interviews, star_evals=[])
     assert "Behavioral STAR Calibration" in rec_star["focus_title"]
     assert "6_STAR_Coach.py" in rec_star["target_page"]
+
+
+def test_next_best_practice_no_interviews_with_one_star_eval(db_session, test_users):
+    """Regression: empty interviews with 1 STAR eval must not raise ValueError."""
+    u1, _ = test_users
+    star_repo = STARRepository(db_session)
+    star_repo.save_evaluation(
+        user_id=u1.id,
+        question="Tell me about a conflict.",
+        candidate_answer="I aligned stakeholders around metrics.",
+        evaluation_result={
+            "overall_score": 7,
+            "situation_score": 8,
+            "task_score": 7,
+            "action_score": 8,
+            "result_score": 4,
+        },
+    )
+    stars = star_repo.get_all_for_user(u1.id)
+
+    rec = AnalyticsService.get_next_best_practice_recommendation(interviews=[], star_evals=stars)
+    assert rec["focus_title"] == "Technical Screening Baseline"
+    assert rec["target_page"] == "1_Mock_Interview.py"
+    assert "1 behavioral STAR story" in rec["why"]
+    assert "7.0/10" in rec["why"]
+    assert any("Result" in item for item in rec["action_items"])
+
+
+def test_next_best_practice_no_interviews_with_multiple_star_evals_and_job_gaps(
+    db_session, test_users
+):
+    """Regression: empty interviews with multiple STAR evals computes avg & weakest component."""
+    u1, _ = test_users
+    star_repo = STARRepository(db_session)
+    job_repo = JobMatchRepository(db_session)
+
+    star_repo.save_evaluation(
+        user_id=u1.id,
+        question="Q1",
+        candidate_answer="A1",
+        evaluation_result={
+            "overall_score": 6,
+            "situation_score": 8,
+            "task_score": 3,
+            "action_score": 7,
+            "result_score": 6,
+        },
+    )
+    star_repo.save_evaluation(
+        user_id=u1.id,
+        question="Q2",
+        candidate_answer="A2",
+        evaluation_result={
+            "overall_score": 8,
+            "situation_score": 9,
+            "task_score": 5,
+            "action_score": 9,
+            "result_score": 8,
+        },
+    )
+    job_repo.save_analysis(
+        user_id=u1.id,
+        resume_filename="r.pdf",
+        job_title="Backend Engineer",
+        match_percentage=72.0,
+        analysis_data='{"missing_skills": ["Kubernetes", "Redis"]}',
+    )
+
+    stars = star_repo.get_all_for_user(u1.id)
+    jobs = job_repo.get_all_for_user(u1.id)
+
+    rec = AnalyticsService.get_next_best_practice_recommendation(
+        interviews=[], star_evals=stars, job_matches=jobs
+    )
+    assert rec["focus_title"] == "Technical Screening Baseline"
+    assert rec["target_page"] == "1_Mock_Interview.py"
+    assert "2 behavioral STAR stories" in rec["why"]
+    assert "7.0/10" in rec["why"]
+    assert any("Task" in item for item in rec["action_items"])
+    assert any("Kubernetes" in item and "Redis" in item for item in rec["action_items"])
+
+
+def test_next_best_practice_both_interviews_and_star_evals(db_session, test_users):
+    """Normal datasets with both interviews and STAR evals keep competency-based routing."""
+    u1, _ = test_users
+    int_repo = InterviewRepository(db_session)
+    star_repo = STARRepository(db_session)
+
+    int_repo.save_interview(
+        session_id="s-both-1",
+        user_id=u1.id,
+        role="Backend Engineer",
+        difficulty="Intermediate",
+        resume_filename=None,
+        overall_score=7.2,
+        recommendation_status="HIRE",
+        questions_data=[
+            {
+                "question": "Q",
+                "answer": "A",
+                "technical_score": 8,
+                "communication_score": 8,
+                "problem_solving": 4,
+                "confidence": 8,
+                "relevance_score": 8,
+                "summary": "S",
+                "strengths": [],
+                "weaknesses": [],
+                "improvements": [],
+            }
+        ],
+    )
+    star_repo.save_evaluation(
+        user_id=u1.id,
+        question="Q",
+        candidate_answer="A",
+        evaluation_result={
+            "overall_score": 8,
+            "situation_score": 8,
+            "task_score": 8,
+            "action_score": 8,
+            "result_score": 8,
+        },
+    )
+
+    rec = AnalyticsService.get_next_best_practice_recommendation(
+        interviews=int_repo.get_all_interviews(u1.id),
+        star_evals=star_repo.get_all_for_user(u1.id),
+    )
+    assert rec["focus_title"] == "System Design & Algorithmic Trade-offs"
+    assert rec["target_page"] == "1_Mock_Interview.py"
+    assert "40/100" in rec["why"]
+
+
+def test_next_best_practice_incomplete_star_and_malformed_job_match():
+    """Incomplete STAR records (None scores) and malformed job match JSON must not crash."""
+    incomplete_star = STAREvaluation(
+        question="Q",
+        candidate_answer="A",
+        situation_score=None,
+        task_score=None,
+        action_score=None,
+        result_score=None,
+        overall_score=None,
+    )
+
+    class _BadJobMatch:
+        timestamp = datetime.utcnow()
+        analysis_data = "not-valid-json"
+
+    rec = AnalyticsService.get_next_best_practice_recommendation(
+        interviews=[],
+        star_evals=[incomplete_star],
+        job_matches=[_BadJobMatch()],
+    )
+    assert rec["focus_title"] == "Technical Screening Baseline"
+    assert rec["target_page"] == "1_Mock_Interview.py"
+    assert "1 behavioral STAR story" in rec["why"]
+    assert "/10" not in rec["why"]
+
+
+def test_next_best_practice_explicit_empty_lists():
+    """Passing explicit empty lists for all arguments returns baseline onboarding recommendation."""
+    rec = AnalyticsService.get_next_best_practice_recommendation(
+        interviews=[], star_evals=[], job_matches=[], resume_analyses=[]
+    )
+    assert rec["focus_title"] == "Foundational Technical Screening"
+    assert rec["target_page"] == "1_Mock_Interview.py"
 
 
 def test_dashboard_multi_user_isolation(db_session, test_users):

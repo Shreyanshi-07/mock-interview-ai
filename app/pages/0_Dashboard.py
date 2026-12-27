@@ -64,6 +64,66 @@ def get_score_color(score: float) -> str:
         return "#F59E0B"  # Amber
     return "#EF4444"      # Rose
 
+def _render_next_best_practice(rec: dict, button_key: str) -> None:
+    """Render the personalized 'What Should I Practice Next?' recommendation card."""
+    st.markdown(f"""
+    <div class="glass-card" style="border: 1px solid rgba(99, 102, 241, 0.4); border-left: 6px solid var(--accent); padding:24px;">
+        <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
+            <span style="font-size:24px;">🎯</span>
+            <div style="font-size:18px; font-weight:800; color:var(--text-primary);">YOUR NEXT BEST PRACTICE: {escape_html(rec['focus_title'])}</div>
+        </div>
+        <p style="font-size:14px; color:#C7D2FE; margin-bottom:14px; line-height:1.6;">
+            <strong>Diagnostic Rationale:</strong> {escape_html(rec['why'])}
+        </p>
+        <div style="font-size:13px; font-weight:700; color:var(--text-muted); text-transform:uppercase; margin-bottom:8px;">Recommended Next Steps:</div>
+    """, unsafe_allow_html=True)
+
+    for item in rec["action_items"]:
+        st.markdown(f"<div style='font-size:13px; color:var(--text-primary); margin-bottom:4px;'>→ {escape_html(item)}</div>", unsafe_allow_html=True)
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    rec_btn_col1, _ = st.columns([1, 2])
+    with rec_btn_col1:
+        if st.button(rec["button_label"], key=button_key, use_container_width=True, type="primary"):
+            st.switch_page(f"app/pages/{rec['target_page']}")
+
+
+def _render_star_summary_card(star_evals: list) -> None:
+    """Render the Behavioral STAR Bank summary card from real saved evaluations."""
+    star_sum = AnalyticsService.get_star_summary(star_evals)
+    if star_sum["count"] > 0:
+        story_label = "story" if star_sum["count"] == 1 else "stories"
+        st.markdown(f"""
+        <div class="glass-card" style="padding:20px;">
+            <div style="font-size:13px; font-weight:700; color:var(--accent-light); text-transform:uppercase; margin-bottom:12px;">Behavioral STAR Bank</div>
+            <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+                <span style="color:var(--text-muted);">Average STAR Score:</span>
+                <strong>{star_sum['avg_score']}/10</strong>
+            </div>
+            <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+                <span style="color:var(--text-muted);">Stories Saved:</span>
+                <strong>{star_sum['count']} {story_label}</strong>
+            </div>
+            <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
+                <span style="color:var(--text-muted);">Strongest Component:</span>
+                <strong style="color:var(--success);">{escape_html(star_sum['strongest'])}</strong>
+            </div>
+            <div style="display:flex; justify-content:space-between;">
+                <span style="color:var(--text-muted);">Focus Component:</span>
+                <strong style="color:var(--rose);">{escape_html(star_sum['weakest'])}</strong>
+            </div>
+        </div>
+        """, unsafe_allow_html=True)
+    else:
+        st.markdown("""
+        <div class="glass-card" style="padding:20px;">
+            <div style="font-size:13px; font-weight:700; color:var(--accent-light); text-transform:uppercase; margin-bottom:8px;">Behavioral STAR Bank</div>
+            <p style="font-size:13px; color:var(--text-muted);">No STAR stories saved yet. Practice structured answers to build your interview story bank.</p>
+        </div>
+        """, unsafe_allow_html=True)
+
+
 # ── 1. OVERALL INTERVIEW READINESS HERO ────────────────────────────────────────
 readiness_data = AnalyticsService.get_overall_interview_readiness(
     interviews=all_interviews,
@@ -72,8 +132,8 @@ readiness_data = AnalyticsService.get_overall_interview_readiness(
     resume_analyses=all_resumes
 )
 
-if not has_interviews:
-    # ── ONBOARDING EMPTY STATE ────────────────────────────────────────────────
+if not has_interviews and not has_stars:
+    # ── ONBOARDING EMPTY STATE (NO INTERVIEWS, NO STAR STORIES) ──────────────
     st.markdown("""
     <div class="glass-card" style="text-align:center; padding:40px 24px; border: 1px dashed rgba(99, 102, 241, 0.4);">
         <span style="font-size:48px;">🚀</span>
@@ -94,6 +154,24 @@ if not has_interviews:
     with col_cta3:
         if st.button("📄 Analyze Resume with ATS Engine", use_container_width=True):
             st.switch_page("app/pages/2_Resume_Analyzer.py")
+
+elif not has_interviews and has_stars:
+    # ── STAR-ONLY STATE (REAL STAR PROGRESS + TECHNICAL BASELINE CTA) ────────
+    st.info(escape_html(readiness_data["message"]))
+
+    rec = AnalyticsService.get_next_best_practice_recommendation(
+        interviews=all_interviews,
+        star_evals=all_stars,
+        job_matches=all_jobs,
+        resume_analyses=all_resumes,
+    )
+    _render_next_best_practice(rec, button_key="next_best_practice_star_only_btn")
+
+    st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown('<div class="section-header"><span>⭐</span> Behavioral Progress So Far</div>', unsafe_allow_html=True)
+    star_only_col, _ = st.columns(2)
+    with star_only_col:
+        _render_star_summary_card(all_stars)
 
 else:
     # ── READINESS HERO BANNER ─────────────────────────────────────────────────
@@ -262,28 +340,7 @@ else:
         job_matches=all_jobs,
         resume_analyses=all_resumes
     )
-
-    st.markdown(f"""
-    <div class="glass-card" style="border: 1px solid rgba(99, 102, 241, 0.4); border-left: 6px solid var(--accent); padding:24px;">
-        <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px;">
-            <span style="font-size:24px;">🎯</span>
-            <div style="font-size:18px; font-weight:800; color:var(--text-primary);">YOUR NEXT BEST PRACTICE: {escape_html(rec['focus_title'])}</div>
-        </div>
-        <p style="font-size:14px; color:#C7D2FE; margin-bottom:14px; line-height:1.6;">
-            <strong>Diagnostic Rationale:</strong> {escape_html(rec['why'])}
-        </p>
-        <div style="font-size:13px; font-weight:700; color:var(--text-muted); text-transform:uppercase; margin-bottom:8px;">Recommended Next Steps:</div>
-    """, unsafe_allow_html=True)
-
-    for item in rec["action_items"]:
-        st.markdown(f"<div style='font-size:13px; color:var(--text-primary); margin-bottom:4px;'>→ {escape_html(item)}</div>", unsafe_allow_html=True)
-
-    st.markdown("</div>", unsafe_allow_html=True)
-
-    rec_btn_col1, _ = st.columns([1, 2])
-    with rec_btn_col1:
-        if st.button(rec["button_label"], use_container_width=True, type="primary"):
-            st.switch_page(f"app/pages/{rec['target_page']}")
+    _render_next_best_practice(rec, button_key="next_best_practice_btn")
 
     # ── 6. CAREER & BEHAVIORAL READINESS INTEGRATION ──────────────────────────
     st.markdown("<br>", unsafe_allow_html=True)
@@ -291,36 +348,7 @@ else:
 
     c_col1, c_col2 = st.columns(2)
     with c_col1:
-        star_sum = AnalyticsService.get_star_summary(all_stars)
-        if star_sum["count"] > 0:
-            st.markdown(f"""
-            <div class="glass-card" style="padding:20px;">
-                <div style="font-size:13px; font-weight:700; color:var(--accent-light); text-transform:uppercase; margin-bottom:12px;">Behavioral STAR Bank</div>
-                <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                    <span style="color:var(--text-muted);">Average STAR Score:</span>
-                    <strong>{star_sum['avg_score']}/10</strong>
-                </div>
-                <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                    <span style="color:var(--text-muted);">Stories Saved:</span>
-                    <strong>{star_sum['count']} stories</strong>
-                </div>
-                <div style="display:flex; justify-content:space-between; margin-bottom:8px;">
-                    <span style="color:var(--text-muted);">Strongest Component:</span>
-                    <strong style="color:var(--success);">{star_sum['strongest']}</strong>
-                </div>
-                <div style="display:flex; justify-content:space-between;">
-                    <span style="color:var(--text-muted);">Focus Component:</span>
-                    <strong style="color:var(--rose);">{star_sum['weakest']}</strong>
-                </div>
-            </div>
-            """, unsafe_allow_html=True)
-        else:
-            st.markdown("""
-            <div class="glass-card" style="padding:20px;">
-                <div style="font-size:13px; font-weight:700; color:var(--accent-light); text-transform:uppercase; margin-bottom:8px;">Behavioral STAR Bank</div>
-                <p style="font-size:13px; color:var(--text-muted);">No STAR stories saved yet. Practice structured answers to build your interview story bank.</p>
-            </div>
-            """, unsafe_allow_html=True)
+        _render_star_summary_card(all_stars)
 
     with c_col2:
         career_sum = AnalyticsService.get_career_readiness_summary(all_resumes, all_jobs)

@@ -289,3 +289,126 @@ def test_dashboard_navigation_buttons_switch_pages(
     assert expected_heading in result["rendered_text"], (
         f"Expected {expected_heading!r} after clicking {button_label!r}"
     )
+
+
+_STAR_ONLY_DASHBOARD_SCRIPT = r"""
+import json
+from streamlit.testing.v1 import AppTest
+
+from app.database.connection import SessionLocal, engine, get_db
+from app.repository.interview_repository import InterviewRepository
+from app.repository.star_repository import STARRepository
+from app.repository.user_repository import UserRepository
+from app.services.auth_service import AuthService
+
+try:
+    InterviewRepository.create_tables()
+    with get_db() as db:
+        user = UserRepository(db).create_user(
+            "staronly@example.com",
+            AuthService.hash_password("StarOnlyPass123!"),
+        )
+        user_id = user.id
+        STARRepository(db).save_evaluation(
+            user_id=user_id,
+            question="Tell me about a time you resolved a production outage.",
+            candidate_answer="I isolated the pool exhaustion and added backoff retries.",
+            evaluation_result={
+                "overall_score": 7,
+                "situation_score": 8,
+                "task_score": 7,
+                "action_score": 8,
+                "result_score": 4,
+            },
+        )
+
+    at = AppTest.from_file("main.py", default_timeout=25)
+    at.session_state["logged_in"] = True
+    at.session_state["user_id"] = user_id
+    at.session_state["user_email"] = "staronly@example.com"
+    at.run()
+
+    initial_exceptions = [f"{e.type}: {e.message}" for e in at.exception]
+    initial_errors = [e.value for e in at.error]
+    rendered_text = "\n".join(
+        [m.value for m in at.markdown]
+        + [i.value for i in at.info]
+        + [t.value for t in at.title]
+    )
+    buttons = [b.label for b in at.button]
+
+    cta = next((b for b in at.button if b.label == "Start First Mock Interview 🎯"), None)
+    if cta is None:
+        raise AssertionError(f"Expected STAR-only recommendation button. Buttons: {buttons}")
+
+    cta.click().run()
+    after_exceptions = [f"{e.type}: {e.message}" for e in at.exception]
+    after_errors = [e.value for e in at.error]
+    after_text = "\n".join([m.value for m in at.markdown] + [t.value for t in at.title])
+
+    print(
+        "STAR_ONLY_RESULT:"
+        + json.dumps(
+            {
+                "initial_exceptions": initial_exceptions,
+                "initial_errors": initial_errors,
+                "rendered_text": rendered_text,
+                "after_exceptions": after_exceptions,
+                "after_errors": after_errors,
+                "after_text": after_text,
+            }
+        )
+    )
+finally:
+    SessionLocal.remove()
+    engine.dispose()
+"""
+
+
+def test_dashboard_star_only_state_shows_recommendation_without_fake_metrics(tmp_path: Path):
+    """Dashboard renders real STAR progress and technical baseline recommendation when interviews=0."""
+    db_file = tmp_path / "star_only.db"
+    env = os.environ.copy()
+    env["DATABASE_URL"] = f"sqlite:///{db_file.as_posix()}"
+    env["USE_MOCK_DATA"] = "true"
+    env["GEMINI_API_KEY"] = ""
+
+    proc = subprocess.run(
+        [sys.executable, "-c", _STAR_ONLY_DASHBOARD_SCRIPT],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    marker = "STAR_ONLY_RESULT:"
+    result_line = next(
+        (line for line in proc.stdout.splitlines() if line.startswith(marker)),
+        None,
+    )
+    assert proc.returncode == 0, (
+        f"STAR-only Dashboard test failed (rc={proc.returncode})\n"
+        f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+    assert result_line is not None
+    result = json.loads(result_line[len(marker):])
+
+    assert result["initial_exceptions"] == []
+    assert result["initial_errors"] == []
+    text = result["rendered_text"]
+    assert "Technical Screening Baseline" in text
+    assert "1 behavioral STAR story" in text
+    assert "7.0/10" in text
+    assert "Result" in text
+    assert "Behavioral STAR Bank" in text
+    assert "Complete at least 1 mock interview session" in text
+    # Must NOT show fabricated technical analytics when zero interviews exist
+    assert "Interview Readiness Index</div>" not in text
+    assert "Readiness Calibration Breakdown" not in text
+    assert "Core Competency Scorecard" not in text
+    assert "Longitudinal Competency Trends" not in text
+
+    assert result["after_exceptions"] == []
+    assert result["after_errors"] == []
+    assert "Technical Mock Interview" in result["after_text"]

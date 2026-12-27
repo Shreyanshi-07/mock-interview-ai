@@ -470,14 +470,76 @@ class AnalyticsService:
 
         missing_skills_preview = []
         if job_matches:
+            sorted_jobs = sorted(
+                job_matches,
+                key=lambda x: getattr(x, "timestamp", None) or datetime.min,
+                reverse=True,
+            )
             try:
-                latest_jm_data = json.loads(job_matches[0].analysis_data)
-                missing_skills_preview = latest_jm_data.get("missing_skills", [])
-            except Exception:
+                latest_jm_data = json.loads(sorted_jobs[0].analysis_data)
+                if isinstance(latest_jm_data, dict):
+                    missing_skills_preview = latest_jm_data.get("missing_skills", []) or []
+            except (json.JSONDecodeError, TypeError, AttributeError):
                 pass
+
+        if not interviews and star_evals:
+            star_count = len(star_evals)
+            story_word = "story" if star_count == 1 else "stories"
+            scored_stars = [
+                s for s in star_evals if getattr(s, "overall_score", None) is not None
+            ]
+            if scored_stars:
+                avg_star = round(sum(s.overall_score for s in scored_stars) / len(scored_stars), 1)
+                why_msg = (
+                    f"You have saved {star_count} behavioral STAR {story_word} "
+                    f"(avg {avg_star}/10), but have not completed a technical mock interview yet."
+                )
+            else:
+                why_msg = (
+                    f"You have saved {star_count} behavioral STAR {story_word}, "
+                    f"but have not completed a technical mock interview yet."
+                )
+
+            component_attrs = [
+                ("Situation", "situation_score"),
+                ("Task", "task_score"),
+                ("Action", "action_score"),
+                ("Result", "result_score"),
+            ]
+            component_avgs = {}
+            for label, attr in component_attrs:
+                vals = [getattr(s, attr) for s in star_evals if getattr(s, attr, None) is not None]
+                if vals:
+                    component_avgs[label] = sum(vals) / len(vals)
+
+            action_items = [
+                "Complete 1 Technical Mock Interview targeting your desired role.",
+                "Upload your resume to generate grounded technical questions.",
+            ]
+            if component_avgs:
+                weakest_star_comp = min(component_avgs, key=component_avgs.get)
+                action_items.append(
+                    f"Continue strengthening your weakest STAR component ({weakest_star_comp}) while building your technical baseline."
+                )
+            if missing_skills_preview:
+                action_items.append(
+                    f"Target key job-match skill gaps: {', '.join(missing_skills_preview[:2])}."
+                )
+
+            return {
+                "focus_title": "Technical Screening Baseline",
+                "why": why_msg,
+                "action_items": action_items,
+                "target_page": "1_Mock_Interview.py",
+                "button_label": "Start First Mock Interview 🎯"
+            }
 
         lowest_comp = min(scorecard.items(), key=lambda x: x[1]["score"])
         comp_name, comp_data = lowest_comp
+        latest_interview = max(
+            interviews,
+            key=lambda x: getattr(x, "timestamp", None) or datetime.min,
+        )
 
         if comp_name == "Problem Solving":
             return {
@@ -518,7 +580,7 @@ class AnalyticsService:
         else:
             return {
                 "focus_title": "End-to-End Mock Interview Simulation",
-                "why": f"Enhance delivery consistency across your target {interviews[0].role if interviews else 'Engineering'} role.",
+                "why": f"Enhance delivery consistency across your target {latest_interview.role if latest_interview.role else 'Engineering'} role.",
                 "action_items": [
                     "Complete a timed 5-question mock loop.",
                     "Review interviewer verdicts and follow-up drills.",
