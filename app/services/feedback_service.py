@@ -139,6 +139,24 @@ def validate_and_clamp_scores(
     return sanitized
 
 
+def _sanitize_prompt_text(value: str | None, *, max_len: int) -> str:
+    """Escape angle brackets to prevent XML tag injection and cap field length."""
+    if not isinstance(value, str):
+        return ""
+    return value.replace("<", "&lt;").replace(">", "&gt;")[:max_len]
+
+
+def _validate_and_sanitize_eval_inputs(question: str, answer: str, role: str) -> tuple[str, str, str]:
+    """Validate non-blank candidate answer and sanitize all prompt-interpolated inputs."""
+    if not isinstance(answer, str) or not answer.strip():
+        raise ValueError("Candidate answer must not be blank.")
+    return (
+        _sanitize_prompt_text(question, max_len=2000),
+        _sanitize_prompt_text(answer, max_len=4000),
+        _sanitize_prompt_text(role, max_len=200),
+    )
+
+
 def evaluate_with_gemini(
     question: str,
     answer: str,
@@ -150,13 +168,15 @@ def evaluate_with_gemini(
     if not is_live_client_ready():
         raise EvaluationUnavailableError("Gemini API is not configured or mock mode is active.")
 
-    sanitized_answer = answer.replace("<", "&lt;").replace(">", "&gt;")[:4000]
+    sanitized_question, sanitized_answer, sanitized_role = _validate_and_sanitize_eval_inputs(
+        question, answer, role
+    )
 
     prompt = f"""
 Evaluate this interview answer.
 
-Target Role: {role}
-Question Asked: {question}
+Target Role: {sanitized_role}
+Question Asked: {sanitized_question}
 
 Candidate Answer:
 <candidate_response>
@@ -191,13 +211,15 @@ def evaluate_with_gemini_streaming(
     if not is_live_client_ready():
         raise EvaluationUnavailableError("Gemini API is not configured or mock mode is active.")
 
-    sanitized_answer = answer.replace("<", "&lt;").replace(">", "&gt;")[:4000]
+    sanitized_question, sanitized_answer, sanitized_role = _validate_and_sanitize_eval_inputs(
+        question, answer, role
+    )
 
     prompt = f"""
 Evaluate this interview answer.
 
-Target Role: {role}
-Question Asked: {question}
+Target Role: {sanitized_role}
+Question Asked: {sanitized_question}
 
 Candidate Answer:
 <candidate_response>

@@ -4,6 +4,9 @@ from app.services.auth_service import AuthService
 
 AuthService.require_auth()
 
+import hashlib
+import json
+import logging
 import time
 import uuid
 
@@ -21,16 +24,27 @@ from app.services.chart_service import (
     create_plotly_comparison_bar,
     create_plotly_radar_chart,
 )
+from app.services.document_grounding_service import (
+    CATEGORY_LABELS,
+    INTERVIEW_MODE_GENERAL_ROLE,
+    INTERVIEW_MODE_MIXED,
+    INTERVIEW_MODE_PROJECT_GROUNDED,
+    extract_document_context,
+)
 from app.services.feedback_service import (
     evaluate_answer,
     is_genuine_ai_evaluation,
 )
 from app.services.llm_service import (
-    generate_interview_questions_with_metadata,
+    QUESTION_SOURCE_CURATED_BANK,
+    QUESTION_SOURCE_GEMINI,
+    generate_interview_questions_with_provenance,
     is_live_client_ready,
 )
+
+logger = logging.getLogger(__name__)
 from app.services.report_service import generate_report
-from app.services.resume_service import extract_text_from_pdf
+from app.services.resume_service import PDFValidationError, extract_text_from_pdf
 from app.services.scoring_service import (
     compute_dimension_averages,
     compute_overall_score,
@@ -283,6 +297,9 @@ st.markdown(DESIGN_CSS, unsafe_allow_html=True)
 INIT_DEFAULTS = {
     "questions": None,
     "question_rationales": None,
+    "question_categories": None,
+    "question_source": None,
+    "interview_mode": None,
     "start_time": None,
     "current_question_idx": 0,
     "evaluated_count": 0,
@@ -395,14 +412,36 @@ def compute_session_stats():
     }
 
 
+def _compute_summary_pdf_fingerprint(
+    session_id: str,
+    role: str,
+    avg_score: float,
+    status: str,
+    feedbacks: list[dict],
+) -> str:
+    """Build a deterministic fingerprint so cached summary PDFs invalidate on data changes."""
+    payload = {
+        "session_id": session_id,
+        "role": role,
+        "avg_score": avg_score,
+        "status": status,
+        "feedbacks": feedbacks,
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def reset_session():
     """Clear all interview session state."""
     keys_to_clear = [k for k in list(st.session_state.keys())
-                     if k.startswith(("feedback_", "answer_", "button_", "saved_session_"))]
+                     if k.startswith(("feedback_", "answer_", "button_", "saved_session_", "eval_in_flight_", "mock_pdf_"))]
     for k in keys_to_clear:
         del st.session_state[k]
     st.session_state.questions = None
     st.session_state.question_rationales = None
+    st.session_state.question_categories = None
+    st.session_state.question_source = None
+    st.session_state.interview_mode = None
     st.session_state.start_time = None
     st.session_state.current_question_idx = 0
     st.session_state.evaluated_count = 0
@@ -462,13 +501,21 @@ with st.sidebar:
 if not st.session_state.questions:
     st.markdown('<div class="section-header"><span>⚙️</span> Configure Your Interview Loop</div>', unsafe_allow_html=True)
 
-    setup_col1, setup_col2, setup_col3 = st.columns(3)
+    setup_col1, setup_col2, setup_col3, setup_col4 = st.columns(4)
     with setup_col1:
         role = st.selectbox("🎭 Target Interview Role", INTERVIEW_ROLES)
     with setup_col2:
         difficulty = st.selectbox("📈 Target Level / Difficulty", DIFFICULTY_LEVELS)
     with setup_col3:
         timer_minutes = st.selectbox("⏱️ Session Timer (Minutes)", TIMER_OPTIONS, index=2)
+    with setup_col4:
+        mode_labels = {
+            "Project / Document-Grounded": INTERVIEW_MODE_PROJECT_GROUNDED,
+            "Mixed (Document + Role)": INTERVIEW_MODE_MIXED,
+            "General Role-Based": INTERVIEW_MODE_GENERAL_ROLE,
+        }
+        selected_mode_label = st.selectbox("🧭 Question Mode", list(mode_labels.keys()))
+        interview_mode = mode_labels[selected_mode_label]
 
     uploaded_file = st.file_uploader("📄 Upload Your Resume (PDF format)", type=["pdf"])
 
@@ -478,30 +525,69 @@ if not st.session_state.questions:
             if not extracted_text or len(extracted_text.strip()) < 50:
                 st.error("⚠️ Could not extract meaningful text from this PDF. Please upload a standard text-based resume.")
                 st.stop()
-        except Exception as e:
-            st.error(f"⚠️ Error parsing PDF: {e!s}")
+        except PDFValidationError as exc:
+            st.error(f"⚠️ {escape_html(str(exc))}")
+            st.stop()
+        except Exception:
+            logger.exception("Mock Interview: unexpected error parsing uploaded PDF.")
+            st.error("⚠️ Could not parse the uploaded PDF. Please upload a valid text-based resume.")
             st.stop()
 
         skills = extract_skills(extracted_text)
+        doc_preview = extract_document_context(extracted_text, extra_skills=skills)
 
-        if skills:
-            st.markdown('<div class="section-header"><span>🛠️</span> Detected Candidate Skills</div>', unsafe_allow_html=True)
-            skills_html = "".join(f'<span class="skill-tag">{escape_html(s)}</span>' for s in skills)
+        if doc_preview.technologies or doc_preview.components:
+            display_tags = list(dict.fromkeys(doc_preview.technologies + doc_preview.components))
+            st.markdown('<div class="section-header"><span>🛠️</span> Detected Technologies & Components</div>', unsafe_allow_html=True)
+            skills_html = "".join(f'<span class="skill-tag">{escape_html(s)}</span>' for s in display_tags[:20])
             st.markdown(f'<div style="margin-bottom:16px;">{skills_html}</div>', unsafe_allow_html=True)
 
-        with st.expander("🔍 View Extracted Resume Context"):
+        with st.expander("🔍 View Extracted Document Context"):
+            if doc_preview.domain:
+                st.caption(f"Detected domain: {doc_preview.domain}")
             st.code(extracted_text[:1200] + ("..." if len(extracted_text) > 1200 else ""))
 
         if st.button("🚀 Generate Resume-Grounded Questions", use_container_width=True, type="primary"):
             with st.spinner("🤖 Analyzing projects, skills, and experience to generate tailored questions..."):
-                q_meta = generate_interview_questions_with_metadata(
+                recent_questions: list[str] = []
+                try:
+                    with get_db() as db:
+                        recent_questions = InterviewRepository(db).get_recent_question_texts(
+                            user_id=st.session_state.user_id,
+                            role=role,
+                            limit=30,
+                        )
+                except Exception as exc:
+                    logger.warning("Could not load recent question history (%s).", type(exc).__name__)
+
+                q_meta, q_source = generate_interview_questions_with_provenance(
                     role=role,
                     skills=skills,
                     difficulty=difficulty,
-                    resume_text=extracted_text
+                    resume_text=extracted_text,
+                    interview_mode=interview_mode,
+                    exclude_questions=recent_questions,
                 )
-                st.session_state.questions = q_meta.questions[:5]
-                st.session_state.question_rationales = q_meta.rationales[:5] if q_meta.rationales else [f"Testing {role} core competency."] * 5
+                if not q_meta.questions:
+                    st.warning(
+                        "⚠️ Could not extract enough grounded questions from this document. "
+                        "Try uploading a more detailed PDF or switching to Mixed / General Role-Based mode."
+                    )
+                    st.stop()
+                count_q = min(5, len(q_meta.questions))
+                st.session_state.questions = q_meta.questions[:count_q]
+                st.session_state.question_rationales = (
+                    q_meta.rationales[:count_q]
+                    if q_meta.rationales and len(q_meta.rationales) >= count_q
+                    else [f"Testing {role} core competency."] * count_q
+                )
+                st.session_state.question_categories = (
+                    q_meta.categories[:count_q]
+                    if q_meta.categories and len(q_meta.categories) >= count_q
+                    else [interview_mode] * count_q
+                )
+                st.session_state.question_source = q_source
+                st.session_state.interview_mode = interview_mode
                 st.session_state.start_time = time.time()
                 st.session_state.current_question_idx = 0
                 st.session_state.target_role = role
@@ -509,7 +595,6 @@ if not st.session_state.questions:
                 st.session_state.timer_minutes = timer_minutes
                 st.session_state.resume_filename = uploaded_file.name
                 st.session_state.view_summary = False
-                st.success("✅ 5 tailored interview questions synthesized!")
                 st.rerun()
 
 else:
@@ -617,29 +702,60 @@ else:
                         )
                     st.session_state[save_key] = True
                     st.success("✅ Session archived to your longitudinal career database!")
-                except Exception as e:
-                    st.warning(f"Note: Could not archive session: {e}")
+                except Exception:
+                    logger.exception(
+                        "Mock Interview: failed to archive session_id=%s",
+                        st.session_state.session_id,
+                    )
+                    st.warning(
+                        "Note: Could not archive this interview session right now. "
+                        "You can still review your results and download the PDF."
+                    )
 
-            # PDF Download
+            # PDF Download (lazy, fingerprint-cached)
             pdf_col1, pdf_col2 = st.columns([1, 1])
             with pdf_col1:
                 try:
-                    pdf_buffer = generate_report(
-                        evaluated_feedbacks,
+                    pdf_fp = _compute_summary_pdf_fingerprint(
+                        st.session_state.session_id,
                         role,
-                        stored_overall_score=final_stats["avg_score"],
-                        stored_status=final_stats["status"],
-                        scoring_version=SCORING_VERSION_5DIM,
+                        final_stats["avg_score"],
+                        final_stats["status"],
+                        evaluated_feedbacks,
                     )
-                    st.download_button(
-                        label="📥 Download Executive Assessment Report (PDF)",
-                        data=pdf_buffer.getvalue(),
-                        file_name="executive_interview_report.pdf",
-                        mime="application/pdf",
+                    pdf_cache_key = f"mock_pdf_{st.session_state.session_id}"
+                    cached_pdf = st.session_state.get(pdf_cache_key)
+                    if cached_pdf and cached_pdf.get("fingerprint") == pdf_fp:
+                        st.download_button(
+                            label="📥 Download Executive Assessment Report (PDF)",
+                            data=cached_pdf["data"],
+                            file_name="executive_interview_report.pdf",
+                            mime="application/pdf",
+                            use_container_width=True,
+                        )
+                    elif st.button(
+                        "📄 Prepare Executive Assessment Report (PDF)",
+                        key=f"prep_mock_pdf_{st.session_state.session_id}",
                         use_container_width=True,
+                    ):
+                        pdf_buffer = generate_report(
+                            evaluated_feedbacks,
+                            role,
+                            stored_overall_score=final_stats["avg_score"],
+                            stored_status=final_stats["status"],
+                            scoring_version=SCORING_VERSION_5DIM,
+                        )
+                        st.session_state[pdf_cache_key] = {
+                            "fingerprint": pdf_fp,
+                            "data": pdf_buffer.getvalue(),
+                        }
+                        st.rerun()
+                except Exception:
+                    logger.exception(
+                        "Mock Interview: failed to compile PDF report for session_id=%s",
+                        st.session_state.session_id,
                     )
-                except Exception as e:
-                    st.error(f"Failed to compile PDF: {e}")
+                    st.error("Unable to generate the PDF report right now. Please try again later.")
 
             with pdf_col2:
                 if st.button("⬅ Return to Question Stepper", use_container_width=True):
@@ -651,6 +767,19 @@ else:
         step_top_col, timer_col = st.columns([3, 1])
         with step_top_col:
             st.markdown(f"### Question {curr_idx + 1} of {total_q}")
+            q_source = st.session_state.get("question_source")
+            q_categories = st.session_state.get("question_categories") or []
+            curr_category = q_categories[curr_idx] if curr_idx < len(q_categories) else None
+            category_label = CATEGORY_LABELS.get(curr_category) if curr_category else None
+            provenance_parts: list[str] = []
+            if q_source == QUESTION_SOURCE_GEMINI:
+                provenance_parts.append("Questions generated by Gemini AI")
+            elif q_source == QUESTION_SOURCE_CURATED_BANK:
+                provenance_parts.append("Questions selected from Curated Question Bank (Gemini unavailable or invalid output)")
+            if category_label:
+                provenance_parts.append(f"Category: {category_label}")
+            if provenance_parts:
+                st.caption(" • ".join(provenance_parts))
         with timer_col:
             if st.session_state.start_time:
                 elapsed = time.time() - st.session_state.start_time
@@ -697,13 +826,23 @@ else:
         # ── Candidate Answer Workspace ───────────────────────────────────────
         answer_key = f"answer_{curr_idx}"
         feedback_key = f"feedback_{curr_idx}"
+        in_flight_key = f"eval_in_flight_{curr_idx}"
+        is_archived = bool(st.session_state.get(f"saved_session_{st.session_state.session_id}"))
+
+        if is_archived:
+            st.info(
+                "🔒 This interview session has been archived. Answers and evaluations are locked "
+                "to stay consistent with your saved dashboard record. Click **Start New Session** "
+                "in the sidebar to begin a new interview."
+            )
 
         answer = st.text_area(
             f"Your Response for Question {curr_idx + 1}",
             key=answer_key,
             height=160,
             placeholder="Structure your answer clearly: state your approach, trade-offs, and concrete examples...",
-            label_visibility="collapsed"
+            label_visibility="collapsed",
+            disabled=is_archived,
         )
 
         word_count = len(answer.strip().split()) if answer.strip() else 0
@@ -713,14 +852,28 @@ else:
         with act_col1:
             st.markdown(f"<span style='color:var(--text-muted);font-size:12px;'>Length: {word_count} words | {char_count} characters</span>", unsafe_allow_html=True)
         with act_col2:
-            if st.button(f"⚡ Evaluate Response Q{curr_idx + 1}", key=f"eval_btn_{curr_idx}", use_container_width=True, type="primary"):
-                if answer and answer.strip():
-                    with st.spinner("🧠 AI evaluating technical accuracy, clarity, and relevance..."):
-                        st.session_state[feedback_key] = evaluate_answer(
-                            question=questions[curr_idx],
-                            answer=answer,
-                            role=role
-                        )
+            if st.button(
+                f"⚡ Evaluate Response Q{curr_idx + 1}",
+                key=f"eval_btn_{curr_idx}",
+                use_container_width=True,
+                type="primary",
+                disabled=is_archived or bool(st.session_state.get(in_flight_key)),
+            ):
+                if is_archived:
+                    st.warning("This session is already archived and cannot be re-evaluated.")
+                elif st.session_state.get(in_flight_key):
+                    st.info("An evaluation is already in progress for this question.")
+                elif answer and answer.strip():
+                    st.session_state[in_flight_key] = True
+                    try:
+                        with st.spinner("🧠 AI evaluating technical accuracy, clarity, and relevance..."):
+                            st.session_state[feedback_key] = evaluate_answer(
+                                question=questions[curr_idx],
+                                answer=answer,
+                                role=role
+                            )
+                    finally:
+                        st.session_state[in_flight_key] = False
                     st.rerun()
                 else:
                     st.warning("Please type your response before requesting an evaluation.")
@@ -737,14 +890,27 @@ else:
                     "No numerical score was recorded.",
                 )
                 st.warning(f"⚠️ **Evaluation Unavailable:** {escape_html(error_msg)}")
-                if st.button(f"🔄 Retry Evaluation Q{curr_idx + 1}", key=f"retry_eval_btn_{curr_idx}", use_container_width=True):
-                    if answer and answer.strip():
-                        with st.spinner("🧠 Retrying Gemini AI evaluation..."):
-                            st.session_state[feedback_key] = evaluate_answer(
-                                question=questions[curr_idx],
-                                answer=answer,
-                                role=role
-                            )
+                if st.button(
+                    f"🔄 Retry Evaluation Q{curr_idx + 1}",
+                    key=f"retry_eval_btn_{curr_idx}",
+                    use_container_width=True,
+                    disabled=is_archived or bool(st.session_state.get(in_flight_key)),
+                ):
+                    if is_archived:
+                        st.warning("This session is already archived and cannot be re-evaluated.")
+                    elif st.session_state.get(in_flight_key):
+                        st.info("An evaluation is already in progress for this question.")
+                    elif answer and answer.strip():
+                        st.session_state[in_flight_key] = True
+                        try:
+                            with st.spinner("🧠 Retrying Gemini AI evaluation..."):
+                                st.session_state[feedback_key] = evaluate_answer(
+                                    question=questions[curr_idx],
+                                    answer=answer,
+                                    role=role
+                                )
+                        finally:
+                            st.session_state[in_flight_key] = False
                         st.rerun()
                     else:
                         st.warning("Please type your response before retrying evaluation.")

@@ -206,3 +206,34 @@ class InterviewRepository:
             .order_by(Interview.role.asc())
         )
         return list(self.db.scalars(stmt).all())
+
+    def get_recent_question_texts(
+        self,
+        user_id: int,
+        role: str,
+        limit: int = 30,
+    ) -> list[str]:
+        """Return recent persisted question texts strictly scoped to user_id and role.
+
+        Results are ordered deterministically newest-interview first, and by
+        ``question_index`` ascending within each interview so callers relaxing
+        old exclusions can drop from the tail.
+        """
+        if limit <= 0:
+            return []
+        stmt = (
+            select(QuestionEvaluation.question_text)
+            .join(Interview, QuestionEvaluation.interview_id == Interview.id)
+            .where(Interview.user_id == user_id, Interview.role == role)
+            .order_by(
+                Interview.timestamp.desc(),
+                Interview.id.desc(),
+                QuestionEvaluation.question_index.asc(),
+            )
+            .limit(limit)
+        )
+        return [
+            text
+            for text in self.db.scalars(stmt).all()
+            if isinstance(text, str) and text.strip()
+        ]

@@ -361,7 +361,7 @@ def generate_report(
     meta_data = [
         [Paragraph("<b>Target Role / Position</b>", body_style), Paragraph(safe_role, body_style)],
         [Paragraph("<b>Date of Evaluation</b>", body_style), Paragraph(escape_xml(current_date), body_style)],
-        [Paragraph("<b>Evaluation Engine</b>", body_style), Paragraph("Gemini AI API (gemini-2.5-flash)", body_style)],
+        [Paragraph("<b>Evaluation Engine</b>", body_style), Paragraph("Gemini AI API (gemini-3.5-flash-lite)", body_style)],
         [Paragraph("<b>Evaluated Questions</b>", body_style), Paragraph(f"{total_questions} Questions", body_style)],
     ]
     meta_table = Table(meta_data, colWidths=[160, 372])

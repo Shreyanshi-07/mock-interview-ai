@@ -71,11 +71,19 @@ def validate_feedback_metadata(data: Mapping[str, Any]) -> dict[str, Any]:
 class QuestionList(BaseModel):
     """Schema representing generated interview questions tailored to role, skills, and resume."""
     questions: list[str] = Field(
-        description="A list of exactly 5 interview questions targeting candidate skills, resume claims, and target role."
+        description="A list of up to 5 distinct interview questions matching the requested interview mode."
     )
     rationales: list[str] | None = Field(
         default=None,
-        description="Brief explanation of why each question was selected based on the candidate's resume/skills."
+        description="Brief explanation of why each question was selected based on explicit document content or role criteria."
+    )
+    categories: list[str] | None = Field(
+        default=None,
+        description=(
+            "Per-question category aligned 1:1 with questions. Must be one of: "
+            "'document_grounded', 'hypothetical_extension', 'role_based_extension', "
+            "or 'general_role_based'."
+        ),
     )
 
 

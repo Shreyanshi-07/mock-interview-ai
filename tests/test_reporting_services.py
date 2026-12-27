@@ -81,6 +81,8 @@ def test_generate_report_single_feedback():
     with fitz.open(stream=pdf_data, filetype="pdf") as doc:
         text = "".join(page.get_text() for page in doc)
     assert "N/A (Legacy 4-dim)" in text
+    assert "Gemini AI API (gemini-3.5-flash-lite)" in text
+    assert "gemini-2.5-flash" not in text
 
 
 def test_generate_report_multiple_feedbacks():

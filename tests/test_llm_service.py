@@ -7,8 +7,10 @@ import pytest
 from google.genai import _transformers, types
 from pydantic import ValidationError
 
+from app.services import feedback_service
 from app.services.job_match_service import JobMatchService
 from app.services.llm_service import (
+    MODEL_ID,
     generate_interview_questions,
     generate_interview_questions_with_metadata,
     get_mock_job_match,
@@ -45,31 +47,36 @@ def test_get_mock_questions_structure():
 
 
 def test_generate_interview_questions_grounding():
-    """Verify question generation works cleanly with resume text provided."""
+    """Verify mixed-mode question generation combines grounded and role questions cleanly."""
     resume_text = "Senior Software Engineer with 5 years experience building payment systems using Redis and FastAPI."
     questions = generate_interview_questions(
         resume_text=resume_text,
         role="Backend Developer",
         skills=["Python", "FastAPI", "Redis"],
-        difficulty="Advanced"
+        difficulty="Advanced",
+        interview_mode="mixed",
     )
     assert isinstance(questions, list)
     assert len(questions) == 5
 
 
 def test_generate_interview_questions_with_metadata_returns_rationales():
-    """Verify question generation returns structured QuestionList with per-question rationales."""
+    """Verify mixed-mode question generation returns structured QuestionList with rationales and categories."""
     resume_text = "Full Stack Engineer with React, Node.js, and PostgreSQL background."
     meta = generate_interview_questions_with_metadata(
         role="Full Stack Developer",
         skills=["React", "PostgreSQL"],
         difficulty="Intermediate",
-        resume_text=resume_text
+        resume_text=resume_text,
+        interview_mode="mixed",
     )
     assert isinstance(meta, QuestionList)
     assert len(meta.questions) == 5
     assert meta.rationales is not None
     assert len(meta.rationales) == 5
+    assert meta.categories is not None
+    assert "document_grounded" in meta.categories
+    assert "general_role_based" in meta.categories
 
 
 def test_mock_resume_analysis():
@@ -314,3 +321,9 @@ def test_auxiliary_services_resilient_to_offline_mode():
     )
     assert isinstance(star, dict)
     assert "overall_score" in star
+
+
+def test_configured_gemini_model_id():
+    """Runtime Gemini model configuration must use gemini-3.5-flash-lite across LLM and feedback services."""
+    assert MODEL_ID == "gemini-3.5-flash-lite"
+    assert feedback_service.MODEL_ID == "gemini-3.5-flash-lite"

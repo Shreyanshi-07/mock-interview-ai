@@ -2,6 +2,8 @@
 
 import logging
 import os
+import random
+from collections.abc import Sequence
 from typing import TypeVar
 
 from dotenv import load_dotenv
@@ -9,6 +11,20 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, ValidationError
 
+from app.data.question_bank import select_questions_from_bank
+from app.services.document_grounding_service import (
+    INTERVIEW_MODE_GENERAL_ROLE,
+    INTERVIEW_MODE_MIXED,
+    INTERVIEW_MODE_PROJECT_GROUNDED,
+    QUESTION_CATEGORY_DOCUMENT_GROUNDED,
+    QUESTION_CATEGORY_GENERAL_ROLE,
+    QUESTION_CATEGORY_HYPOTHETICAL_EXTENSION,
+    QUESTION_CATEGORY_ROLE_EXTENSION,
+    build_document_grounded_fallback_items,
+    extract_document_context,
+    is_role_based_extension,
+    validate_question_grounding,
+)
 from app.services.schemas import (
     JobMatchSchema,
     QuestionList,
@@ -25,7 +41,10 @@ logger = logging.getLogger(__name__)
 
 T = TypeVar("T", bound=BaseModel)
 
-MODEL_ID = "gemini-2.5-flash"
+MODEL_ID = "gemini-3.5-flash-lite"
+GEMINI_TIMEOUT_MS = 30_000  # 30 seconds (google-genai HttpOptions.timeout is in ms)
+QUESTION_SOURCE_GEMINI = "gemini"
+QUESTION_SOURCE_CURATED_BANK = "curated_bank"
 api_key = os.getenv("GEMINI_API_KEY", "").strip()
 
 # Check if mock mode is explicitly set or if key is missing/placeholder
@@ -40,10 +59,20 @@ client: genai.Client | None = None
 
 if not USE_MOCK_DATA:
     try:
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=types.HttpOptions(timeout=GEMINI_TIMEOUT_MS),
+        )
     except Exception as e:
         logger.warning(f"Failed to initialize Gemini Client: {e}. Defaulting to mock mode.")
         USE_MOCK_DATA = True
+
+
+def _sanitize_prompt_text(value: str | None, *, max_len: int) -> str:
+    """Neutralize XML tag breakouts and cap prompt-interpolated field length."""
+    if not isinstance(value, str):
+        return ""
+    return value.replace("<", "&lt;").replace(">", "&gt;")[:max_len]
 
 
 def is_live_client_ready() -> bool:
@@ -53,45 +82,29 @@ def is_live_client_ready() -> bool:
 
 # ── Structured Fallback Mock Data Providers ───────────────────────────────────
 
-def get_mock_questions(role: str, skills: list[str], difficulty: str) -> QuestionList:
-    """Generate deterministic, high-quality mock interview questions based on role and skills."""
-    skill_set = {s.lower() for s in skills}
-    questions = []
-    rationales = []
-
-    if "python" in skill_set or "backend" in role.lower():
-        questions.append("Can you explain how Python handles memory management, reference counting, and the role of the GIL in multithreading?")
-        rationales.append("Targeting core backend runtime internals and concurrency foundations.")
-        questions.append("How do you design a database schema with indexing strategies for high-concurrency read/write operations?")
-        rationales.append("Evaluating data modeling depth and performance optimization under scale.")
-    elif "react" in skill_set or "frontend" in role.lower():
-        questions.append("Explain the virtual DOM diffing algorithm in React and when you would use useMemo vs useCallback.")
-        rationales.append("Assessing component rendering optimization and client performance knowledge.")
-        questions.append("How do you optimize Core Web Vitals and manage complex client-side state in production?")
-        rationales.append("Probing real-world frontend architectural standards and user experience metrics.")
-    elif "data" in role.lower() or "machine learning" in skill_set:
-        questions.append("How do you handle severe class imbalance in classification models without overfitting?")
-        rationales.append("Evaluating statistical validation and loss function customization.")
-        questions.append("Explain the difference between bagging and boosting with real-world architectural tradeoffs.")
-        rationales.append("Testing ensemble learning and algorithmic selection principles.")
-    else:
-        questions.append("Walk me through the architecture of the most challenging distributed system you designed.")
-        rationales.append("Assessing high-level systems design, boundaries, and trade-off articulation.")
-        questions.append("How do you ensure zero-downtime database migrations in a production deployment?")
-        rationales.append("Evaluating operational maturity and continuous delivery reliability.")
-
-    questions.append(f"For a {difficulty} {role}, how do you approach debugging intermittent latency spikes in production microservices?")
-    rationales.append("Evaluating observability, distributed tracing, and root-cause analysis methodology.")
-
-    questions.append("Describe a situation where you had to refactor a critical legacy component while maintaining continuous delivery.")
-    rationales.append("Assessing software maintainability, risk mitigation, and automated regression testing.")
-
-    questions.append("How do you evaluate security vulnerabilities (such as SQL injection, SSRF, or XSS) during peer code reviews?")
-    rationales.append("Testing security mindset and defensive engineering best practices.")
-
+def get_mock_questions(
+    role: str,
+    skills: list[str],
+    difficulty: str,
+    *,
+    exclude_questions: Sequence[str] | None = None,
+    exclude_question_ids: Sequence[str] | None = None,
+    rng: random.Random | None = None,
+) -> QuestionList:
+    """Select five balanced, randomized questions from the curated role-aware bank."""
+    selected = select_questions_from_bank(
+        role=role,
+        difficulty=difficulty,
+        skills=skills,
+        count=5,
+        exclude_questions=exclude_questions,
+        exclude_question_ids=exclude_question_ids,
+        rng=rng,
+    )
     return QuestionList(
-        questions=questions[:5],
-        rationales=rationales[:5]
+        questions=[q.text for q in selected],
+        rationales=[q.rationale for q in selected],
+        categories=[QUESTION_CATEGORY_GENERAL_ROLE] * len(selected),
     )
 
 
@@ -286,40 +299,161 @@ def generate_structured_data(
 
 # ── Question Generation Implementation ─────────────────────────────────────────
 
-def generate_interview_questions_with_metadata(
+def generate_interview_questions_with_provenance(
     role: str,
     skills: list[str],
     difficulty: str,
-    resume_text: str = ""
-) -> QuestionList:
+    resume_text: str = "",
+    *,
+    interview_mode: str = INTERVIEW_MODE_PROJECT_GROUNDED,
+    exclude_questions: Sequence[str] | None = None,
+    exclude_question_ids: Sequence[str] | None = None,
+    rng: random.Random | None = None,
+) -> tuple[QuestionList, str]:
+    """Generate tailored interview questions along with source provenance and categories.
+
+    Returns ``(question_list, source)`` where ``source`` is
+    ``QUESTION_SOURCE_GEMINI`` or ``QUESTION_SOURCE_CURATED_BANK``.
     """
-    Generate tailored interview questions with rationales grounded in candidate resume and skills.
-    """
-    clean_resume = resume_text.replace("<", "&lt;").replace(">", "&gt;")[:2500] if resume_text else ""
+    has_document = bool(isinstance(resume_text, str) and resume_text.strip())
+    effective_mode = (
+        interview_mode
+        if has_document
+        else INTERVIEW_MODE_GENERAL_ROLE
+    )
+    clean_resume = _sanitize_prompt_text(resume_text, max_len=6000) if has_document else ""
+    clean_role = _sanitize_prompt_text(role, max_len=200) or "Software Engineer"
+    clean_difficulty = _sanitize_prompt_text(difficulty, max_len=50) or "Intermediate"
+    clean_skills = [
+        cleaned
+        for s in (skills or [])[:40]
+        if (cleaned := _sanitize_prompt_text(s, max_len=80).strip())
+    ]
+
+    doc_context = extract_document_context(clean_resume, extra_skills=clean_skills) if has_document else None
+
+    if effective_mode == INTERVIEW_MODE_PROJECT_GROUNDED and doc_context is not None:
+        mode_instructions = """INTERVIEW MODE: Project / Document-Grounded ONLY.
+- Generate up to 5 distinct questions anchored strictly to explicit facts in the document context below.
+- Use category 'document_grounded' for questions testing documented components, design decisions, algorithms, metrics, or limitations.
+- Use category 'hypothetical_extension' ONLY for document-only hypothetical extensions building directly on documented features WITHOUT introducing undocumented technologies or protocols from the Target Role (for example, do NOT introduce HTTP, REST APIs, web services, Docker, or Kubernetes unless they appear in the document).
+- Rationales MUST cite explicit content from the uploaded document only — never the role profile.
+- FORBIDDEN: 'general_role_based', 'role_based_extension', unrelated DSA (BFS, DFS, hash maps, dynamic programming, trees), undocumented technologies presented as existing implementations, or invented AI/ML models/dashboards not explicitly in the document."""
+        context_block = f"Structured Document Context:\n{doc_context.to_prompt_summary()}\n"
+        rationale_rule = (
+            "Each 'rationale' must be a concise 1-sentence reason grounded EXCLUSIVELY "
+            "in explicit content from the uploaded document."
+        )
+        detected_tech_display = (
+            ", ".join(doc_context.technologies + doc_context.components)
+            if (doc_context.technologies or doc_context.components)
+            else "Use only technologies and components explicitly stated in the document"
+        )
+        role_header = f"Reference Audience Label (do NOT import role-only technologies): {clean_role}"
+    elif effective_mode == INTERVIEW_MODE_MIXED and doc_context is not None:
+        mode_instructions = f"""INTERVIEW MODE: Mixed (Document + General Role).
+- Include a mix of:
+  - 'document_grounded': explicit facts from the uploaded document.
+  - 'hypothetical_extension': document-only hypothetical extensions using documented concepts.
+  - 'role_based_extension': hypothetical questions wrapping or extending a documented concept with a technology/protocol from the {clean_role} role profile not in the document (e.g., HTTP web service wrapper).
+  - 'general_role_based': standalone {clean_difficulty} {clean_role} questions.
+- Never present an undocumented technology, AI model, or dashboard as an existing project implementation.
+- Label each question accurately in 'categories' so document and role provenance stay distinguishable."""
+        context_block = f"Structured Document Context:\n{doc_context.to_prompt_summary()}\n"
+        rationale_rule = (
+            "Each 'rationale' must clearly state whether the question comes from the "
+            "uploaded document, the role profile, or both."
+        )
+        detected_tech_display = (
+            ", ".join(doc_context.technologies + doc_context.components)
+            if (doc_context.technologies or doc_context.components)
+            else (", ".join(clean_skills) if clean_skills else "Use concepts from document and target role")
+        )
+        role_header = f"Candidate Target Role: {clean_role}"
+    else:
+        mode_instructions = f"""INTERVIEW MODE: General Role-Based.
+- Generate 5 distinct general interview questions for a {clean_difficulty} {clean_role}.
+- Label each question as 'general_role_based' in 'categories'. Never misrepresent them as 'document_grounded'."""
+        context_block = ""
+        rationale_rule = "Each 'rationale' must be a concise 1-sentence reason grounded in the target role criterion."
+        detected_tech_display = ", ".join(clean_skills) if clean_skills else "General role competencies"
+        role_header = f"Candidate Target Role: {clean_role}"
 
     prompt = f"""You are a principal technical hiring manager conducting a technical screening interview.
 
-Candidate Target Role: {role}
-Interview Difficulty: {difficulty}
-Detected Technical Skills: {', '.join(skills) if skills else 'General Computer Science'}
+{role_header}
+Interview Difficulty: {clean_difficulty}
+Explicitly Detected Skills / Components: {detected_tech_display}
 
-Candidate Resume Excerpt:
+{context_block}
+Candidate Resume / Project Document Excerpt:
 <candidate_resume>
-{clean_resume if clean_resume else "No resume text provided. Target standard core role competencies."}
+{clean_resume if clean_resume else "No document text provided. Target standard core role competencies."}
 </candidate_resume>
 
-INSTRUCTIONS:
-1. Generate exactly 5 distinct, high-signal interview questions:
-   - 2 questions must probe specific architecture, tools, or accomplishments mentioned in the candidate's resume/skills.
-   - 2 questions must test core technical fundamentals, tradeoffs, and edge-case handling for a {difficulty} {role}.
-   - 1 question must be a realistic behavioral or architectural scenario challenge.
-2. For each question, provide a concise 1-sentence 'rationale' explaining why this question was selected based on the candidate's resume/skills.
-3. Ensure questions are concise, professional, and clear."""
+{mode_instructions}
 
-    system_instruction = "You are an expert technical interviewer. Return structured questions with rationales conforming strictly to the schema."
+OUTPUT REQUIREMENTS:
+1. Return 'questions', 'rationales', and 'categories' aligned 1:1 by index.
+2. Allowed 'categories' values: 'document_grounded', 'hypothetical_extension', 'role_based_extension', 'general_role_based'.
+3. {rationale_rule}
+4. Do NOT invent undocumented technologies, AI/ML models, dashboards, metrics, or features as existing implementations."""
 
-    def fallback():
-        return get_mock_questions(role, skills, difficulty)
+    system_instruction = (
+        "You are an expert technical interviewer. Stick strictly to explicit document facts "
+        "when generating document-grounded questions, clearly frame extensions as hypothetical, "
+        "and conform strictly to the JSON schema."
+    )
+
+    used_fallback = False
+
+    def fallback() -> QuestionList:
+        nonlocal used_fallback
+        used_fallback = True
+        if effective_mode == INTERVIEW_MODE_PROJECT_GROUNDED and doc_context is not None:
+            doc_items = build_document_grounded_fallback_items(
+                doc_context,
+                count=5,
+                exclude_questions=exclude_questions or (),
+            )
+            if doc_items:
+                return QuestionList(
+                    questions=[q for q, _, _ in doc_items],
+                    rationales=[r for _, r, _ in doc_items],
+                    categories=[c for _, _, c in doc_items],
+                )
+        if effective_mode == INTERVIEW_MODE_MIXED and doc_context is not None:
+            doc_items = build_document_grounded_fallback_items(
+                doc_context,
+                count=3,
+                exclude_questions=exclude_questions or (),
+            )
+            bank_q = get_mock_questions(
+                role=role,
+                skills=skills,
+                difficulty=difficulty,
+                exclude_questions=list(exclude_questions or ()) + [q for q, _, _ in doc_items],
+                exclude_question_ids=exclude_question_ids,
+                rng=rng,
+            )
+            qs = [q for q, _, _ in doc_items]
+            rs = [r for _, r, _ in doc_items]
+            cs = [c for _, _, c in doc_items]
+            for idx, bq in enumerate(bank_q.questions):
+                if len(qs) >= 5:
+                    break
+                qs.append(bq)
+                rs.append(bank_q.rationales[idx] if bank_q.rationales and idx < len(bank_q.rationales) else f"General {clean_role} question.")
+                cs.append(QUESTION_CATEGORY_GENERAL_ROLE)
+            return QuestionList(questions=qs, rationales=rs, categories=cs)
+        return get_mock_questions(
+            role=role,
+            skills=skills,
+            difficulty=difficulty,
+            exclude_questions=exclude_questions,
+            exclude_question_ids=exclude_question_ids,
+            rng=rng,
+        )
 
     result = generate_structured_data(
         prompt=prompt,
@@ -328,12 +462,129 @@ INSTRUCTIONS:
         mock_fallback_fn=fallback
     )
 
-    # Ensure rationales are present
-    if not result.rationales or len(result.rationales) < len(result.questions):
-        result.rationales = [
-            f"Assessing {role} competencies and experience claims."
-        ] * len(result.questions)
+    # Ensure rationales/categories align with questions
+    raw_questions = list(result.questions or [])
+    raw_rationales = list(result.rationales or [])
+    raw_categories = list(result.categories or [])
+    default_category = (
+        QUESTION_CATEGORY_GENERAL_ROLE
+        if effective_mode == INTERVIEW_MODE_GENERAL_ROLE
+        else QUESTION_CATEGORY_DOCUMENT_GROUNDED
+    )
 
+    # Validate grounding when a document is provided and Gemini returned the items.
+    if (
+        has_document
+        and doc_context is not None
+        and not used_fallback
+        and effective_mode in (INTERVIEW_MODE_PROJECT_GROUNDED, INTERVIEW_MODE_MIXED)
+    ):
+        accepted_q: list[str] = []
+        accepted_r: list[str] = []
+        accepted_c: list[str] = []
+        for idx, q_text in enumerate(raw_questions):
+            r_text = (
+                raw_rationales[idx]
+                if idx < len(raw_rationales) and isinstance(raw_rationales[idx], str) and raw_rationales[idx].strip()
+                else f"Grounded in uploaded document for {clean_role}."
+            )
+            cat = raw_categories[idx] if idx < len(raw_categories) else default_category
+            # In mixed mode, reclassify hypotheticals that pull undocumented role tech or role rationales
+            if (
+                effective_mode == INTERVIEW_MODE_MIXED
+                and cat == QUESTION_CATEGORY_HYPOTHETICAL_EXTENSION
+                and isinstance(q_text, str)
+            ):
+                is_role_ext, _leaked = is_role_based_extension(
+                    q_text,
+                    doc_context,
+                    rationale=r_text,
+                    role_skills=clean_skills,
+                )
+                if is_role_ext:
+                    cat = QUESTION_CATEGORY_ROLE_EXTENSION
+
+            ok, reason = validate_question_grounding(
+                q_text,
+                cat,
+                doc_context,
+                interview_mode=effective_mode,
+                existing_questions=accepted_q,
+                rationale=r_text,
+                role_skills=clean_skills,
+            )
+            if ok:
+                accepted_q.append(q_text.strip())
+                accepted_r.append(r_text.strip())
+                accepted_c.append(cat)
+            else:
+                logger.warning(
+                    "Rejected generated question %d (%s): %s",
+                    idx + 1,
+                    cat,
+                    reason,
+                )
+
+        # Backfill rejected slots ONLY with grounded document items (never sacrifice relevance)
+        if len(accepted_q) < 5 and effective_mode in (INTERVIEW_MODE_PROJECT_GROUNDED, INTERVIEW_MODE_MIXED):
+            needed = 5 - len(accepted_q)
+            backfill = build_document_grounded_fallback_items(
+                doc_context,
+                count=needed,
+                exclude_questions=list(exclude_questions or ()) + accepted_q,
+            )
+            for q_text, r_text, cat in backfill:
+                accepted_q.append(q_text)
+                accepted_r.append(r_text)
+                accepted_c.append(cat)
+
+        result = QuestionList(
+            questions=accepted_q[:5],
+            rationales=accepted_r[:5],
+            categories=accepted_c[:5],
+        )
+    else:
+        # Ensure rationales and categories are aligned for general mode or fallback results
+        if len(raw_rationales) < len(raw_questions):
+            raw_rationales = [
+                f"Assessing {clean_role} competencies and experience claims."
+            ] * len(raw_questions)
+        if len(raw_categories) < len(raw_questions):
+            raw_categories = [default_category] * len(raw_questions)
+        result = QuestionList(
+            questions=raw_questions[:5],
+            rationales=raw_rationales[:5],
+            categories=raw_categories[:5],
+        )
+
+    source = QUESTION_SOURCE_CURATED_BANK if used_fallback else QUESTION_SOURCE_GEMINI
+    return result, source
+
+
+def generate_interview_questions_with_metadata(
+    role: str,
+    skills: list[str],
+    difficulty: str,
+    resume_text: str = "",
+    *,
+    interview_mode: str = INTERVIEW_MODE_PROJECT_GROUNDED,
+    exclude_questions: Sequence[str] | None = None,
+    exclude_question_ids: Sequence[str] | None = None,
+    rng: random.Random | None = None,
+) -> QuestionList:
+    """
+    Generate tailored interview questions with rationales grounded in candidate resume and skills.
+    """
+    result, _source = generate_interview_questions_with_provenance(
+        role=role,
+        skills=skills,
+        difficulty=difficulty,
+        resume_text=resume_text,
+        interview_mode=interview_mode,
+        exclude_questions=exclude_questions,
+        exclude_question_ids=exclude_question_ids,
+        rng=rng,
+    )
     return result
 
 
@@ -341,7 +592,9 @@ def generate_with_gemini(
     role: str,
     skills: list[str],
     difficulty: str,
-    resume_text: str = ""
+    resume_text: str = "",
+    *,
+    interview_mode: str = INTERVIEW_MODE_PROJECT_GROUNDED,
 ) -> list[str]:
     """
     Generate tailored interview questions list (backward compatibility wrapper).
@@ -350,7 +603,8 @@ def generate_with_gemini(
         role=role,
         skills=skills,
         difficulty=difficulty,
-        resume_text=resume_text
+        resume_text=resume_text,
+        interview_mode=interview_mode,
     )
     return q_list.questions[:5]
 
@@ -359,7 +613,9 @@ def generate_interview_questions(
     resume_text: str,
     role: str,
     skills: list[str],
-    difficulty: str
+    difficulty: str,
+    *,
+    interview_mode: str = INTERVIEW_MODE_PROJECT_GROUNDED,
 ) -> list[str]:
     """
     Generate grounded interview questions using Gemini AI or fallback to mock questions.
@@ -368,5 +624,6 @@ def generate_interview_questions(
         role=role,
         skills=skills,
         difficulty=difficulty,
-        resume_text=resume_text
+        resume_text=resume_text,
+        interview_mode=interview_mode,
     )
