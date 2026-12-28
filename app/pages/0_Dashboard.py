@@ -454,10 +454,28 @@ else:
                     st.markdown(f"**Resume Used:** {interview.resume_filename or 'None (Standard Role)'}")
                 with h_col3:
                     st.markdown(f"**Session ID:** `{interview.session_id[:8]}...`")
+                    if getattr(interview, "requested_question_count", None) is not None:
+                        st.caption(
+                            f"Questions: {interview.question_count} saved / "
+                            f"{interview.requested_question_count} requested"
+                        )
 
                 # Detailed Questions Drill-down
                 questions = interview.questions or []
                 if questions:
+                    source_labels = {
+                        "gemini": "AI-generated",
+                        "document_grounded_fallback": "Document-grounded fallback",
+                        "curated_bank": "Curated question bank",
+                    }
+                    comp_labels = {
+                        "fundamentals": "Fundamentals",
+                        "system_design": "System Design",
+                        "debugging_ops": "Debugging & Ops",
+                        "security": "Security",
+                        "behavioral_scenario": "Behavioral Scenario",
+                        "role_specific": "Role-Specific",
+                    }
                     st.markdown("#### Question Evaluations:")
                     for q_idx, q_eval in enumerate(questions, start=1):
                         ans_preview = q_eval.candidate_answer[:200] + ("..." if len(q_eval.candidate_answer) > 200 else "")
@@ -466,9 +484,26 @@ else:
                             if is_legacy_4_dim
                             else f"{q_eval.relevance_score}/10"
                         )
+                        meta_parts = []
+                        q_src = getattr(q_eval, "question_source", None)
+                        if q_src:
+                            meta_parts.append(f"Source: {escape_html(source_labels.get(q_src, q_src))}")
+                        q_comp = getattr(q_eval, "competency", None)
+                        if q_comp:
+                            meta_parts.append(f"Competency: {escape_html(comp_labels.get(q_comp, q_comp))}")
+                        q_diff = getattr(q_eval, "difficulty", None)
+                        if q_diff:
+                            meta_parts.append(f"Difficulty: {escape_html(q_diff)}")
+                        meta_html = (
+                            f'<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">'
+                            f'{" • ".join(meta_parts)}</div>'
+                            if meta_parts
+                            else ""
+                        )
                         st.markdown(f"""
                         <div class="glass-card" style="padding:14px; margin-bottom:10px;">
-                            <div style="font-weight:700; font-size:14px; color:var(--text-primary); margin-bottom:6px;">Q{q_idx}: {escape_html(q_eval.question_text)}</div>
+                            <div style="font-weight:700; font-size:14px; color:var(--text-primary); margin-bottom:4px;">Q{q_idx}: {escape_html(q_eval.question_text)}</div>
+                            {meta_html}
                             <div style="font-size:12px; color:var(--text-muted); margin-bottom:8px;"><strong>Answer:</strong> {escape_html(ans_preview)}</div>
                             <div style="display:flex; gap:12px; flex-wrap:wrap; font-size:12px; margin-bottom:6px;">
                                 <span>Technical: <strong>{q_eval.technical_score}/10</strong></span>

@@ -11,15 +11,19 @@ import time
 import uuid
 
 from app.constants import (
+    DEFAULT_INTERVIEW_LENGTH,
     DIFFICULTY_LEVELS,
+    INTERVIEW_LENGTH_OPTIONS,
     INTERVIEW_ROLES,
     SCORING_VERSION_5DIM,
     TIMER_OPTIONS,
 )
+from app.data.question_bank import COMPETENCIES
 
 # Database components
 from app.database.connection import get_db
 from app.repository.interview_repository import InterviewRepository
+from app.services.adaptive_service import plan_competency_slots
 from app.services.chart_service import (
     create_plotly_comparison_bar,
     create_plotly_radar_chart,
@@ -37,7 +41,9 @@ from app.services.feedback_service import (
 )
 from app.services.llm_service import (
     QUESTION_SOURCE_CURATED_BANK,
+    QUESTION_SOURCE_DOCUMENT_FALLBACK,
     QUESTION_SOURCE_GEMINI,
+    derive_session_source,
     generate_interview_questions_with_provenance,
     is_live_client_ready,
 )
@@ -294,12 +300,35 @@ st.markdown(DESIGN_CSS, unsafe_allow_html=True)
 
 # ── Session State Initialization ─────────────────────────────────────────────
 
+_QUESTION_SOURCE_LABELS = {
+    QUESTION_SOURCE_GEMINI: "AI-generated",
+    QUESTION_SOURCE_DOCUMENT_FALLBACK: "Document-grounded fallback",
+    QUESTION_SOURCE_CURATED_BANK: "Curated question bank",
+}
+
+_COMPETENCY_LABELS = {
+    "fundamentals": "Fundamentals",
+    "system_design": "System Design",
+    "debugging_ops": "Debugging & Ops",
+    "security": "Security",
+    "behavioral_scenario": "Behavioral Scenario",
+    "role_specific": "Role-Specific",
+}
+
 INIT_DEFAULTS = {
     "questions": None,
     "question_rationales": None,
     "question_categories": None,
+    "question_sources": None,
+    "question_competencies": None,
+    "question_difficulties": None,
+    "question_ids": None,
     "question_source": None,
+    "requested_question_count": None,
+    "partial_generation_notice": None,
     "interview_mode": None,
+    "saved_answers": {},
+    "evaluated_answers": {},
     "start_time": None,
     "current_question_idx": 0,
     "evaluated_count": 0,
@@ -346,15 +375,26 @@ def render_score_card(label: str, score: float):
 
 
 def compute_session_stats():
-    """Compute aggregated statistics strictly from genuine AI-evaluated questions."""
+    """Compute aggregated statistics strictly from genuine, non-stale AI-evaluated questions."""
     questions = st.session_state.questions or []
+    saved_map = st.session_state.get("saved_answers")
+    eval_map = st.session_state.get("evaluated_answers")
     feedbacks = []
     unavailable_count = 0
+    stale_count = 0
     for i in range(len(questions)):
         fk = f"feedback_{i}"
         if fk in st.session_state:
             fb = st.session_state[fk]
-            if is_genuine_ai_evaluation(fb):
+            snapshot = str(eval_map[i]) if isinstance(eval_map, dict) and i in eval_map else None
+            current_ans = (
+                str(saved_map[i])
+                if isinstance(saved_map, dict) and i in saved_map
+                else str(st.session_state.get(f"answer_{i}", ""))
+            )
+            if snapshot is not None and current_ans != snapshot:
+                stale_count += 1
+            elif is_genuine_ai_evaluation(fb):
                 feedbacks.append(fb)
             else:
                 unavailable_count += 1
@@ -366,6 +406,7 @@ def compute_session_stats():
         return {
             "evaluated": 0,
             "unavailable_count": unavailable_count,
+            "stale_count": stale_count,
             "all_genuine": False,
             "total": total,
             "avg_score": 0.0,
@@ -398,7 +439,10 @@ def compute_session_stats():
     return {
         "evaluated": evaluated,
         "unavailable_count": unavailable_count,
-        "all_genuine": (evaluated == total and total > 0 and unavailable_count == 0),
+        "stale_count": stale_count,
+        "all_genuine": (
+            evaluated == total and total > 0 and unavailable_count == 0 and stale_count == 0
+        ),
         "total": total,
         "avg_score": avg_score,
         "avg_technical": avg_t,
@@ -431,6 +475,65 @@ def _compute_summary_pdf_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _get_saved_answer(idx: int) -> str:
+    """Return preserved answer text across widget reruns and legacy direct session keys."""
+    saved_map = st.session_state.get("saved_answers")
+    if isinstance(saved_map, dict) and idx in saved_map:
+        return str(saved_map[idx])
+    return str(st.session_state.get(f"answer_{idx}", ""))
+
+
+def _get_evaluated_answer_snapshot(idx: int) -> str | None:
+    """Return exact answer text snapshot captured when question ``idx`` was evaluated."""
+    eval_map = st.session_state.get("evaluated_answers")
+    if isinstance(eval_map, dict) and idx in eval_map:
+        return str(eval_map[idx])
+    return None
+
+
+def _is_evaluation_stale(idx: int) -> bool:
+    """Return True if an evaluation exists for ``idx`` whose answer snapshot no longer matches."""
+    if f"feedback_{idx}" not in st.session_state:
+        return False
+    snapshot = _get_evaluated_answer_snapshot(idx)
+    if snapshot is None:
+        return False
+    return _get_saved_answer(idx) != snapshot
+
+
+def _record_evaluation_with_snapshot(
+    idx: int,
+    answer_text: str,
+    evaluation: dict,
+) -> None:
+    """Store an evaluation together with the exact answer text that was evaluated."""
+    if not isinstance(st.session_state.get("saved_answers"), dict):
+        st.session_state.saved_answers = {}
+    if not isinstance(st.session_state.get("evaluated_answers"), dict):
+        st.session_state.evaluated_answers = {}
+    st.session_state.saved_answers[idx] = answer_text
+    st.session_state.evaluated_answers[idx] = answer_text
+    st.session_state[f"feedback_{idx}"] = evaluation
+
+
+def _persist_current_answer(idx: int) -> None:
+    """Persist current widget text into non-widget state so Streamlit doesn't drop it on switch."""
+    answer_key = f"answer_{idx}"
+    if answer_key in st.session_state:
+        if not isinstance(st.session_state.get("saved_answers"), dict):
+            st.session_state.saved_answers = {}
+        st.session_state.saved_answers[idx] = st.session_state[answer_key]
+
+
+def _align_optional_list(values, count: int) -> list:
+    """Return a list of exactly ``count`` items, padding missing entries with ``None``."""
+    raw = list(values) if isinstance(values, list) else []
+    aligned = raw[:count]
+    if len(aligned) < count:
+        aligned.extend([None] * (count - len(aligned)))
+    return aligned
+
+
 def reset_session():
     """Clear all interview session state."""
     keys_to_clear = [k for k in list(st.session_state.keys())
@@ -440,8 +543,16 @@ def reset_session():
     st.session_state.questions = None
     st.session_state.question_rationales = None
     st.session_state.question_categories = None
+    st.session_state.question_sources = None
+    st.session_state.question_competencies = None
+    st.session_state.question_difficulties = None
+    st.session_state.question_ids = None
     st.session_state.question_source = None
+    st.session_state.requested_question_count = None
+    st.session_state.partial_generation_notice = None
     st.session_state.interview_mode = None
+    st.session_state.saved_answers = {}
+    st.session_state.evaluated_answers = {}
     st.session_state.start_time = None
     st.session_state.current_question_idx = 0
     st.session_state.evaluated_count = 0
@@ -501,14 +612,20 @@ with st.sidebar:
 if not st.session_state.questions:
     st.markdown('<div class="section-header"><span>⚙️</span> Configure Your Interview Loop</div>', unsafe_allow_html=True)
 
-    setup_col1, setup_col2, setup_col3, setup_col4 = st.columns(4)
+    setup_col1, setup_col2, setup_col3, setup_col4, setup_col5 = st.columns(5)
     with setup_col1:
         role = st.selectbox("🎭 Target Interview Role", INTERVIEW_ROLES)
     with setup_col2:
         difficulty = st.selectbox("📈 Target Level / Difficulty", DIFFICULTY_LEVELS)
     with setup_col3:
-        timer_minutes = st.selectbox("⏱️ Session Timer (Minutes)", TIMER_OPTIONS, index=2)
+        question_count = st.selectbox(
+            "🔢 Question Count",
+            INTERVIEW_LENGTH_OPTIONS,
+            index=INTERVIEW_LENGTH_OPTIONS.index(DEFAULT_INTERVIEW_LENGTH),
+        )
     with setup_col4:
+        timer_minutes = st.selectbox("⏱️ Session Timer (Minutes)", TIMER_OPTIONS, index=2)
+    with setup_col5:
         mode_labels = {
             "Project / Document-Grounded": INTERVIEW_MODE_PROJECT_GROUNDED,
             "Mixed (Document + Role)": INTERVIEW_MODE_MIXED,
@@ -548,17 +665,45 @@ if not st.session_state.questions:
             st.code(extracted_text[:1200] + ("..." if len(extracted_text) > 1200 else ""))
 
         if st.button("🚀 Generate Resume-Grounded Questions", use_container_width=True, type="primary"):
-            with st.spinner("🤖 Analyzing projects, skills, and experience to generate tailored questions..."):
+            with st.spinner("🤖 Analyzing projects, skills, and history to generate adaptive questions..."):
                 recent_questions: list[str] = []
+                recent_question_ids: list[str] = []
+                recent_scores_by_comp: dict[str, list[float]] = {}
+                history_limit = max(30, question_count * 3)
                 try:
                     with get_db() as db:
-                        recent_questions = InterviewRepository(db).get_recent_question_texts(
+                        repo = InterviewRepository(db)
+                        recent_questions = repo.get_recent_question_texts(
                             user_id=st.session_state.user_id,
                             role=role,
-                            limit=30,
+                            limit=history_limit,
                         )
+                        recent_question_ids = repo.get_recent_question_ids(
+                            user_id=st.session_state.user_id,
+                            role=role,
+                            limit=history_limit,
+                        )
+                        recent_scores_by_comp = {
+                            comp: repo.get_recent_competency_scores(
+                                user_id=st.session_state.user_id,
+                                role=role,
+                                competency=comp,
+                                limit=3,
+                            )
+                            for comp in COMPETENCIES
+                        }
                 except Exception as exc:
-                    logger.warning("Could not load recent question history (%s).", type(exc).__name__)
+                    logger.warning("Could not load adaptive interview history (%s).", type(exc).__name__)
+                    st.warning(
+                        "⚠️ Could not load your previous interview history for adaptive difficulty "
+                        "and repeat prevention. Continuing with your selected difficulty level."
+                    )
+
+                slot_plan = plan_competency_slots(
+                    question_count=question_count,
+                    base_difficulty=difficulty,
+                    recent_scores_by_competency=recent_scores_by_comp,
+                )
 
                 q_meta, q_source = generate_interview_questions_with_provenance(
                     role=role,
@@ -566,7 +711,10 @@ if not st.session_state.questions:
                     difficulty=difficulty,
                     resume_text=extracted_text,
                     interview_mode=interview_mode,
+                    question_count=question_count,
+                    slot_plan=slot_plan,
                     exclude_questions=recent_questions,
+                    exclude_question_ids=recent_question_ids,
                 )
                 if not q_meta.questions:
                     st.warning(
@@ -574,7 +722,8 @@ if not st.session_state.questions:
                         "Try uploading a more detailed PDF or switching to Mixed / General Role-Based mode."
                     )
                     st.stop()
-                count_q = min(5, len(q_meta.questions))
+                count_q = min(question_count, len(q_meta.questions))
+                aligned_sources = _align_optional_list(q_meta.sources, count_q)
                 st.session_state.questions = q_meta.questions[:count_q]
                 st.session_state.question_rationales = (
                     q_meta.rationales[:count_q]
@@ -586,8 +735,22 @@ if not st.session_state.questions:
                     if q_meta.categories and len(q_meta.categories) >= count_q
                     else [interview_mode] * count_q
                 )
-                st.session_state.question_source = q_source
+                st.session_state.question_sources = aligned_sources
+                st.session_state.question_competencies = _align_optional_list(q_meta.competencies, count_q)
+                st.session_state.question_difficulties = _align_optional_list(q_meta.difficulties, count_q)
+                st.session_state.question_ids = _align_optional_list(q_meta.question_ids, count_q)
+                st.session_state.question_source = (
+                    derive_session_source([s for s in aligned_sources if s]) or q_source
+                )
+                st.session_state.requested_question_count = question_count
+                st.session_state.partial_generation_notice = (
+                    f"Generated {count_q} of {question_count} requested questions based on available grounded content."
+                    if count_q < question_count
+                    else None
+                )
                 st.session_state.interview_mode = interview_mode
+                st.session_state.saved_answers = {}
+                st.session_state.evaluated_answers = {}
                 st.session_state.start_time = time.time()
                 st.session_state.current_question_idx = 0
                 st.session_state.target_role = role
@@ -612,14 +775,36 @@ else:
         st.markdown('<div class="section-header"><span>🏆</span> Executive Interview Assessment Report</div>', unsafe_allow_html=True)
 
         final_stats = compute_session_stats()
+        q_categories_all = _align_optional_list(st.session_state.get("question_categories"), total_q)
+        q_sources_all = _align_optional_list(st.session_state.get("question_sources"), total_q)
+        q_competencies_all = _align_optional_list(st.session_state.get("question_competencies"), total_q)
+        q_difficulties_all = _align_optional_list(st.session_state.get("question_difficulties"), total_q)
+        q_ids_all = _align_optional_list(st.session_state.get("question_ids"), total_q)
         evaluated_feedbacks = []
         for i, q in enumerate(questions):
             fk = f"feedback_{i}"
-            if fk in st.session_state and is_genuine_ai_evaluation(st.session_state[fk]):
+            if (
+                fk in st.session_state
+                and not _is_evaluation_stale(i)
+                and is_genuine_ai_evaluation(st.session_state[fk])
+            ):
                 fb_data = st.session_state[fk].copy()
                 fb_data["question"] = q
-                fb_data["answer"] = st.session_state.get(f"answer_{i}", "")
+                snapshot = _get_evaluated_answer_snapshot(i)
+                fb_data["answer"] = snapshot if snapshot is not None else _get_saved_answer(i)
+                fb_data["question_source"] = q_sources_all[i]
+                fb_data["question_category"] = q_categories_all[i]
+                fb_data["question_id"] = q_ids_all[i]
+                fb_data["competency"] = q_competencies_all[i]
+                fb_data["difficulty"] = q_difficulties_all[i]
                 evaluated_feedbacks.append(fb_data)
+
+        if final_stats["stale_count"] > 0:
+            st.warning(
+                f"⚠️ {final_stats['stale_count']} question(s) were edited after evaluation and "
+                "require re-evaluation before this session can be archived. "
+                "Return to the question stepper to re-evaluate."
+            )
 
         if final_stats["unavailable_count"] > 0:
             st.warning(
@@ -638,6 +823,11 @@ else:
                 st.rerun()
         else:
             sum_col1, sum_col2 = st.columns([1, 2])
+            req_count = st.session_state.get("requested_question_count")
+            summary_count_caption = (
+                f"{final_stats['evaluated']} of {total_q} questions AI-evaluated"
+                + (f" ({total_q} of {req_count} requested generated)" if req_count and req_count != total_q else "")
+            )
             with sum_col1:
                 st.markdown(f"""
                 <div class="glass-card" style="text-align:center;padding:32px;">
@@ -645,7 +835,7 @@ else:
                     <div style="font-size:56px;font-weight:900;color:var(--accent-light);line-height:1;">{final_stats['avg_score']}</div>
                     <div style="font-size:14px;color:var(--text-muted);margin-top:4px;">out of 10</div>
                     <div style="margin-top:16px;"><span class="status-badge {final_stats['status_class']}">{final_stats['status']}</span></div>
-                    <div style="margin-top:12px;font-size:12px;color:var(--text-muted);">{final_stats['evaluated']} of {total_q} questions AI-evaluated</div>
+                    <div style="margin-top:12px;font-size:12px;color:var(--text-muted);">{summary_count_caption}</div>
                 </div>
                 """, unsafe_allow_html=True)
 
@@ -699,6 +889,7 @@ else:
                             recommendation_status=final_stats["status"],
                             questions_data=evaluated_feedbacks,
                             scoring_version=SCORING_VERSION_5DIM,
+                            requested_question_count=st.session_state.get("requested_question_count"),
                         )
                     st.session_state[save_key] = True
                     st.success("✅ Session archived to your longitudinal career database!")
@@ -764,18 +955,36 @@ else:
 
     else:
         # ── Stepper Header & Pill Navigation ─────────────────────────────────
+        partial_notice = st.session_state.get("partial_generation_notice")
+        if partial_notice:
+            st.info(escape_html(partial_notice))
+
         step_top_col, timer_col = st.columns([3, 1])
         with step_top_col:
             st.markdown(f"### Question {curr_idx + 1} of {total_q}")
             q_source = st.session_state.get("question_source")
-            q_categories = st.session_state.get("question_categories") or []
-            curr_category = q_categories[curr_idx] if curr_idx < len(q_categories) else None
+            q_categories = _align_optional_list(st.session_state.get("question_categories"), total_q)
+            q_sources = _align_optional_list(st.session_state.get("question_sources"), total_q)
+            q_competencies = _align_optional_list(st.session_state.get("question_competencies"), total_q)
+            q_difficulties = _align_optional_list(st.session_state.get("question_difficulties"), total_q)
+            curr_category = q_categories[curr_idx]
+            curr_source = q_sources[curr_idx]
+            curr_competency = q_competencies[curr_idx]
+            curr_difficulty = q_difficulties[curr_idx]
             category_label = CATEGORY_LABELS.get(curr_category) if curr_category else None
             provenance_parts: list[str] = []
-            if q_source == QUESTION_SOURCE_GEMINI:
+            if curr_source:
+                provenance_parts.append(f"Source: {_QUESTION_SOURCE_LABELS.get(curr_source, curr_source)}")
+            elif q_source == QUESTION_SOURCE_GEMINI:
                 provenance_parts.append("Questions generated by Gemini AI")
             elif q_source == QUESTION_SOURCE_CURATED_BANK:
                 provenance_parts.append("Questions selected from Curated Question Bank (Gemini unavailable or invalid output)")
+            elif q_source == QUESTION_SOURCE_DOCUMENT_FALLBACK:
+                provenance_parts.append("Source: Document-grounded fallback")
+            if curr_competency:
+                provenance_parts.append(f"Competency: {_COMPETENCY_LABELS.get(curr_competency, curr_competency)}")
+            if curr_difficulty:
+                provenance_parts.append(f"Difficulty: {curr_difficulty}")
             if category_label:
                 provenance_parts.append(f"Category: {category_label}")
             if provenance_parts:
@@ -788,21 +997,27 @@ else:
                 icon = "⏳" if remaining > 60 else "🔴"
                 st.markdown(f'<div class="timer-display">{icon} {m:02}:{s:02}</div>', unsafe_allow_html=True)
 
-        # Question Stepper Pills (1-click direct jumping)
-        pill_cols = st.columns(total_q)
-        for i in range(total_q):
-            with pill_cols[i]:
-                fb_item = st.session_state.get(f"feedback_{i}")
-                if is_genuine_ai_evaluation(fb_item):
-                    label_icon = "✅ "
-                elif fb_item is not None:
-                    label_icon = "⚠️ "
-                else:
-                    label_icon = ""
-                btn_type = "primary" if i == curr_idx else "secondary"
-                if st.button(f"{label_icon}Q{i + 1}", key=f"pill_btn_{i}", use_container_width=True, type=btn_type):
-                    st.session_state.current_question_idx = i
-                    st.rerun()
+        # Question Stepper Pills (wrapped into rows of at most 5 for 5/10/15 readability)
+        pills_per_row = 5
+        for row_start in range(0, total_q, pills_per_row):
+            row_end = min(total_q, row_start + pills_per_row)
+            pill_cols = st.columns(pills_per_row)
+            for offset, i in enumerate(range(row_start, row_end)):
+                with pill_cols[offset]:
+                    fb_item = st.session_state.get(f"feedback_{i}")
+                    if _is_evaluation_stale(i):
+                        label_icon = "⚠️ "
+                    elif is_genuine_ai_evaluation(fb_item):
+                        label_icon = "✅ "
+                    elif fb_item is not None:
+                        label_icon = "⚠️ "
+                    else:
+                        label_icon = ""
+                    btn_type = "primary" if i == curr_idx else "secondary"
+                    if st.button(f"{label_icon}Q{i + 1}", key=f"pill_btn_{i}", use_container_width=True, type=btn_type):
+                        _persist_current_answer(curr_idx)
+                        st.session_state.current_question_idx = i
+                        st.rerun()
 
         # ── Context Rationale Card ───────────────────────────────────────────
         rationale_text = rationales[curr_idx] if curr_idx < len(rationales) else "Core competency evaluation."
@@ -836,6 +1051,9 @@ else:
                 "in the sidebar to begin a new interview."
             )
 
+        if answer_key not in st.session_state:
+            st.session_state[answer_key] = _get_saved_answer(curr_idx)
+
         answer = st.text_area(
             f"Your Response for Question {curr_idx + 1}",
             key=answer_key,
@@ -843,7 +1061,10 @@ else:
             placeholder="Structure your answer clearly: state your approach, trade-offs, and concrete examples...",
             label_visibility="collapsed",
             disabled=is_archived,
+            on_change=_persist_current_answer,
+            args=(curr_idx,),
         )
+        _persist_current_answer(curr_idx)
 
         word_count = len(answer.strip().split()) if answer.strip() else 0
         char_count = len(answer.strip())
@@ -865,13 +1086,15 @@ else:
                     st.info("An evaluation is already in progress for this question.")
                 elif answer and answer.strip():
                     st.session_state[in_flight_key] = True
+                    answer_snapshot = answer
                     try:
                         with st.spinner("🧠 AI evaluating technical accuracy, clarity, and relevance..."):
-                            st.session_state[feedback_key] = evaluate_answer(
+                            eval_result = evaluate_answer(
                                 question=questions[curr_idx],
-                                answer=answer,
+                                answer=answer_snapshot,
                                 role=role
                             )
+                        _record_evaluation_with_snapshot(curr_idx, answer_snapshot, eval_result)
                     finally:
                         st.session_state[in_flight_key] = False
                     st.rerun()
@@ -883,7 +1106,12 @@ else:
             fb = st.session_state[feedback_key]
             st.markdown('<hr class="styled-divider">', unsafe_allow_html=True)
 
-            if not is_genuine_ai_evaluation(fb):
+            if _is_evaluation_stale(curr_idx):
+                st.warning(
+                    "⚠️ **Answer edited after evaluation.** This evaluation is outdated and "
+                    "will not be archived. Click **Evaluate Response** above to re-evaluate your updated answer."
+                )
+            elif not is_genuine_ai_evaluation(fb):
                 error_msg = fb.get(
                     "error_message",
                     "AI evaluation is unavailable or did not produce a genuine Gemini assessment. "
@@ -902,13 +1130,15 @@ else:
                         st.info("An evaluation is already in progress for this question.")
                     elif answer and answer.strip():
                         st.session_state[in_flight_key] = True
+                        answer_snapshot = answer
                         try:
                             with st.spinner("🧠 Retrying Gemini AI evaluation..."):
-                                st.session_state[feedback_key] = evaluate_answer(
+                                eval_result = evaluate_answer(
                                     question=questions[curr_idx],
-                                    answer=answer,
+                                    answer=answer_snapshot,
                                     role=role
                                 )
+                            _record_evaluation_with_snapshot(curr_idx, answer_snapshot, eval_result)
                         finally:
                             st.session_state[in_flight_key] = False
                         st.rerun()
@@ -988,11 +1218,13 @@ else:
 
         with nav_prev_col:
             if st.button("⬅ Previous Question", disabled=(curr_idx == 0), use_container_width=True):
+                _persist_current_answer(curr_idx)
                 st.session_state.current_question_idx = max(0, curr_idx - 1)
                 st.rerun()
 
         with nav_next_col:
             if st.button("Next Question ➡", disabled=(curr_idx == total_q - 1), use_container_width=True):
+                _persist_current_answer(curr_idx)
                 st.session_state.current_question_idx = min(total_q - 1, curr_idx + 1)
                 st.rerun()
 
@@ -1000,5 +1232,6 @@ else:
             stats = compute_session_stats()
             summary_btn_label = "🏆 View Final Executive Assessment" if stats["evaluated"] == total_q else f"📊 View Assessment Summary ({stats['evaluated']}/{total_q} Evaluated)"
             if st.button(summary_btn_label, use_container_width=True, type="primary" if stats["evaluated"] == total_q else "secondary"):
+                _persist_current_answer(curr_idx)
                 st.session_state.view_summary = True
                 st.rerun()

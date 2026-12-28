@@ -66,11 +66,32 @@ def test_resume_text_strictly_reaches_gemini_prompt(mock_client, mock_ready):
 class TestLLMFallbacksAndFailureModes:
     """Test all failure modes: missing key, 429 quota limit, API error, malformed JSON, empty input."""
 
-    def test_missing_api_key_or_offline_mode(self):
-        """When client is in offline/mock mode, all 6 services must return valid dicts without crashing."""
+    @patch("app.services.feedback_service.client")
+    @patch("app.services.feedback_service.is_live_client_ready", return_value=False)
+    @patch("app.services.llm_service.client")
+    @patch("app.services.llm_service.is_live_client_ready", return_value=False)
+    def test_missing_api_key_or_offline_mode(
+        self,
+        _mock_llm_ready,
+        mock_llm_client,
+        _mock_fb_ready,
+        mock_fb_client,
+    ):
+        """When client is in offline/mock mode, all services must use safe offline paths without calling Gemini."""
         # 1. Question Generation
-        q = generate_interview_questions("Some resume", "Backend Engineer", ["Python"], "Intermediate")
-        assert isinstance(q, list) and len(q) == 5
+        # Uninformative doc in project_grounded mode must never fall through to curated-bank questions.
+        q_sparse = generate_interview_questions("Some resume", "Backend Engineer", ["Python"], "Intermediate")
+        assert q_sparse == []
+
+        # General role-based offline fallback still returns 5 curated-bank questions.
+        q_general = generate_interview_questions(
+            "",
+            "Backend Engineer",
+            ["Python"],
+            "Intermediate",
+            interview_mode="general_role_based",
+        )
+        assert isinstance(q_general, list) and len(q_general) == 5
 
         # 2. Resume Analyzer
         r = ResumeAnalyzerService.analyze_resume("Python developer with Docker skills.")
@@ -97,6 +118,9 @@ class TestLLMFallbacksAndFailureModes:
         assert isinstance(fb, dict)
         assert fb["evaluation_source"] == "unavailable"
         assert fb["technical_score"] is None
+
+        mock_llm_client.models.generate_content.assert_not_called()
+        mock_fb_client.models.generate_content.assert_not_called()
 
     @patch("app.services.llm_service.is_live_client_ready", return_value=True)
     @patch("app.services.llm_service.client")

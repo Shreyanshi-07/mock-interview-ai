@@ -27,6 +27,21 @@ _STAR_SCORE_COLUMNS = (
     "result_score",
 )
 
+# Nullable Q2 adaptive-engine & provenance columns (no defaults so legacy rows stay NULL).
+_INTERVIEW_Q2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("requested_question_count", "INTEGER"),
+)
+
+_QUESTION_Q2_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("question_source", "VARCHAR(40)"),
+    ("question_category", "VARCHAR(40)"),
+    ("question_id", "VARCHAR(64)"),
+    ("competency", "VARCHAR(40)"),
+    ("difficulty", "VARCHAR(20)"),
+    ("evaluation_source", "VARCHAR(40)"),
+    ("evaluation_status", "VARCHAR(40)"),
+)
+
 
 def _table_exists(cursor: Any, table_name: str) -> bool:
     row = cursor.execute(
@@ -50,17 +65,54 @@ def _add_interview_scoring_version(cursor: Any) -> None:
     cursor.execute("ALTER TABLE interviews ADD COLUMN scoring_version VARCHAR(20)")
 
 
+def _add_missing_columns(
+    cursor: Any,
+    table_name: str,
+    column_defs: tuple[tuple[str, str], ...],
+) -> list[str]:
+    """Add missing nullable columns via ALTER TABLE without rebuilding the table."""
+    existing = _get_table_info(cursor, table_name)
+    added: list[str] = []
+    for col_name, col_type in column_defs:
+        if col_name not in existing:
+            cursor.execute(f'ALTER TABLE "{table_name}" ADD COLUMN "{col_name}" {col_type}')
+            added.append(col_name)
+    return added
+
+
 def _rebuild_question_evaluations(cursor: Any) -> None:
     """Rebuild question_evaluations with NUMERIC(4, 2) score columns.
 
     Must run inside an explicit transaction with ``PRAGMA foreign_keys=OFF`` so
     ``feedback_bullets`` (ON DELETE CASCADE) rows are never deleted on DROP TABLE.
+    Preserves any already-present nullable Q2 metadata columns without inventing values.
     """
     src_count = cursor.execute("SELECT COUNT(*) FROM question_evaluations").fetchone()[0]
+    existing_cols = _get_table_info(cursor, "question_evaluations")
+    existing_q2_defs = [
+        (name, col_type) for name, col_type in _QUESTION_Q2_COLUMNS if name in existing_cols
+    ]
+
+    base_columns = [
+        "id",
+        "interview_id",
+        "question_index",
+        "question_text",
+        "candidate_answer",
+        "technical_score",
+        "communication_score",
+        "problem_solving_score",
+        "confidence_score",
+        "relevance_score",
+        "summary",
+    ]
+    copy_columns = base_columns + [name for name, _ in existing_q2_defs]
+    copy_csv = ",\n            ".join(copy_columns)
+    extra_ddl = "".join(f",\n            {name} {col_type}" for name, col_type in existing_q2_defs)
 
     cursor.execute("DROP TABLE IF EXISTS question_evaluations__new")
     cursor.execute(
-        """
+        f"""
         CREATE TABLE question_evaluations__new (
             id INTEGER NOT NULL,
             interview_id INTEGER NOT NULL,
@@ -72,39 +124,19 @@ def _rebuild_question_evaluations(cursor: Any) -> None:
             problem_solving_score NUMERIC(4, 2) NOT NULL,
             confidence_score NUMERIC(4, 2) NOT NULL,
             relevance_score NUMERIC(4, 2) NOT NULL,
-            summary TEXT NOT NULL,
+            summary TEXT NOT NULL{extra_ddl},
             PRIMARY KEY (id),
             FOREIGN KEY(interview_id) REFERENCES interviews (id) ON DELETE CASCADE
         )
         """
     )
     cursor.execute(
-        """
+        f"""
         INSERT INTO question_evaluations__new (
-            id,
-            interview_id,
-            question_index,
-            question_text,
-            candidate_answer,
-            technical_score,
-            communication_score,
-            problem_solving_score,
-            confidence_score,
-            relevance_score,
-            summary
+            {copy_csv}
         )
         SELECT
-            id,
-            interview_id,
-            question_index,
-            question_text,
-            candidate_answer,
-            technical_score,
-            communication_score,
-            problem_solving_score,
-            confidence_score,
-            relevance_score,
-            summary
+            {copy_csv}
         FROM question_evaluations
         """
     )
@@ -198,20 +230,24 @@ def _rebuild_star_evaluations(cursor: Any) -> None:
     )
 
 
-def _needs_migration(cursor: Any) -> tuple[bool, bool, bool]:
+def _needs_migration(cursor: Any) -> tuple[bool, bool, bool, bool, bool]:
     """Inspect live SQLite table schemas and return which steps are required."""
     need_scoring_version = False
+    need_interview_q2 = False
     if _table_exists(cursor, "interviews"):
         interviews_info = _get_table_info(cursor, "interviews")
         need_scoring_version = "scoring_version" not in interviews_info
+        need_interview_q2 = any(col not in interviews_info for col, _ in _INTERVIEW_Q2_COLUMNS)
 
     need_question_rebuild = False
+    need_question_q2 = False
     if _table_exists(cursor, "question_evaluations"):
         q_info = _get_table_info(cursor, "question_evaluations")
         need_question_rebuild = any(
             col in q_info and not _is_numeric_4_2(q_info[col])
             for col in _QUESTION_SCORE_COLUMNS
         )
+        need_question_q2 = any(col not in q_info for col, _ in _QUESTION_Q2_COLUMNS)
 
     need_star_rebuild = False
     if _table_exists(cursor, "star_evaluations"):
@@ -221,14 +257,22 @@ def _needs_migration(cursor: Any) -> tuple[bool, bool, bool]:
             for col in _STAR_SCORE_COLUMNS
         )
 
-    return need_scoring_version, need_question_rebuild, need_star_rebuild
+    return (
+        need_scoring_version,
+        need_question_rebuild,
+        need_star_rebuild,
+        need_interview_q2,
+        need_question_q2,
+    )
 
 
 def migrate_sqlite_schema(engine: Engine) -> bool:
-    """Apply idempotent Stage 3 SQLite schema migrations if needed.
+    """Apply idempotent Stage 3 and Q2 Stage 1 SQLite schema migrations if needed.
 
-    Returns ``True`` if any migration step was applied, or ``False`` if the
-    database was already up to date (or is not SQLite).
+    Adds nullable Q2 metadata columns in place via ``ALTER TABLE`` without
+    rebuilding existing tables unless Stage 3 score precision upgrades are also
+    required. Returns ``True`` if any migration step was applied, or ``False``
+    if the database was already up to date (or is not SQLite).
     """
     if engine.dialect.name != "sqlite":
         return False
@@ -250,26 +294,44 @@ def migrate_sqlite_schema(engine: Engine) -> bool:
             driver_conn.rollback()
         driver_conn.isolation_level = None
 
-        need_scoring_version, need_question_rebuild, need_star_rebuild = _needs_migration(cursor)
-        if not (need_scoring_version or need_question_rebuild or need_star_rebuild):
+        (
+            need_scoring_version,
+            need_question_rebuild,
+            need_star_rebuild,
+            need_interview_q2,
+            need_question_q2,
+        ) = _needs_migration(cursor)
+        if not (
+            need_scoring_version
+            or need_question_rebuild
+            or need_star_rebuild
+            or need_interview_q2
+            or need_question_q2
+        ):
             return False
 
+        needs_rebuild = need_question_rebuild or need_star_rebuild
         fk_row = cursor.execute("PRAGMA foreign_keys").fetchone()
         fk_was_on = bool(fk_row and fk_row[0])
 
-        # Must run outside any active transaction so DROP TABLE does not cascade-delete children.
-        cursor.execute("PRAGMA foreign_keys=OFF")
-        verify_fk = cursor.execute("PRAGMA foreign_keys").fetchone()
-        if not verify_fk or verify_fk[0] != 0:
-            raise RuntimeError("Failed to disable SQLite foreign_keys before schema migration.")
+        # Only disable foreign keys when a table rebuild (DROP/RENAME) is required.
+        if needs_rebuild:
+            cursor.execute("PRAGMA foreign_keys=OFF")
+            verify_fk = cursor.execute("PRAGMA foreign_keys").fetchone()
+            if not verify_fk or verify_fk[0] != 0:
+                raise RuntimeError("Failed to disable SQLite foreign_keys before schema migration.")
 
         cursor.execute("BEGIN IMMEDIATE")
         in_tx = True
 
         if need_scoring_version:
             _add_interview_scoring_version(cursor)
+        if need_interview_q2:
+            _add_missing_columns(cursor, "interviews", _INTERVIEW_Q2_COLUMNS)
         if need_question_rebuild:
             _rebuild_question_evaluations(cursor)
+        if need_question_q2:
+            _add_missing_columns(cursor, "question_evaluations", _QUESTION_Q2_COLUMNS)
         if need_star_rebuild:
             _rebuild_star_evaluations(cursor)
 
@@ -283,10 +345,13 @@ def migrate_sqlite_schema(engine: Engine) -> bool:
         cursor.execute("COMMIT")
         in_tx = False
         logger.info(
-            "Applied SQLite Stage 3 scoring migration "
-            "(scoring_version=%s, question_evaluations=%s, star_evaluations=%s).",
+            "Applied SQLite schema migration "
+            "(scoring_version=%s, interview_q2=%s, question_rebuild=%s, "
+            "question_q2=%s, star_rebuild=%s).",
             need_scoring_version,
+            need_interview_q2,
             need_question_rebuild,
+            need_question_q2,
             need_star_rebuild,
         )
         return True

@@ -370,8 +370,19 @@ def test_backward_compatible_question_wrappers():
     with_gem = generate_with_gemini("Data Analyst", ["SQL"], "Advanced")
     assert isinstance(with_gem, list) and len(with_gem) == 5
 
-    compat = generate_interview_questions("Resume text", "Software Engineer", ["Git"], "Intermediate")
-    assert isinstance(compat, list) and len(compat) == 5
+    # Uninformative doc in default project_grounded mode must not fall through to curated bank.
+    compat_sparse = generate_interview_questions("Resume text", "Software Engineer", ["Git"], "Intermediate")
+    assert compat_sparse == []
+
+    # General role-based wrapper still returns 5 curated-bank questions offline.
+    compat_role = generate_interview_questions(
+        "",
+        "Software Engineer",
+        ["Git"],
+        "Intermediate",
+        interview_mode="general_role_based",
+    )
+    assert isinstance(compat_role, list) and len(compat_role) == 5
 
 
 # ── 5. UI Provenance Transparency ─────────────────────────────────────────────

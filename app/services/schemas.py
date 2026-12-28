@@ -68,10 +68,10 @@ def validate_feedback_metadata(data: Mapping[str, Any]) -> dict[str, Any]:
     return validated
 
 
-class QuestionList(BaseModel):
-    """Schema representing generated interview questions tailored to role, skills, and resume."""
+class QuestionGenerationResponse(BaseModel):
+    """Gemini-facing structured response schema without server-controlled provenance fields."""
     questions: list[str] = Field(
-        description="A list of up to 5 distinct interview questions matching the requested interview mode."
+        description="Distinct interview questions matching the requested interview mode and count."
     )
     rationales: list[str] | None = Field(
         default=None,
@@ -84,6 +84,50 @@ class QuestionList(BaseModel):
             "'document_grounded', 'hypothetical_extension', 'role_based_extension', "
             "or 'general_role_based'."
         ),
+    )
+    competencies: list[str] | None = Field(
+        default=None,
+        description=(
+            "Per-question competency domain aligned 1:1 with questions. Must match the "
+            "requested slot plan from: 'fundamentals', 'system_design', 'debugging_ops', "
+            "'security', 'behavioral_scenario', or 'role_specific'."
+        ),
+    )
+    difficulties: list[str] | None = Field(
+        default=None,
+        description=(
+            "Per-question difficulty aligned 1:1 with questions. Must match the requested "
+            "slot plan from: 'Beginner', 'Intermediate', or 'Advanced'."
+        ),
+    )
+
+
+class QuestionList(QuestionGenerationResponse):
+    """Application-level interview question list with server-assigned provenance metadata."""
+    competencies: list[str | None] | None = Field(
+        default=None,
+        description=(
+            "Per-question competency domain aligned 1:1 with questions, or None when "
+            "no reliable competency exists (e.g., generic document-grounded fallbacks)."
+        ),
+    )
+    difficulties: list[str | None] | None = Field(
+        default=None,
+        description=(
+            "Per-question difficulty aligned 1:1 with questions, or None when "
+            "no reliable difficulty calibration exists (e.g., generic document-grounded fallbacks)."
+        ),
+    )
+    sources: list[str] | None = Field(
+        default=None,
+        description=(
+            "Server-assigned per-question source aligned 1:1 with questions: "
+            "'gemini', 'curated_bank', or 'document_grounded_fallback'."
+        ),
+    )
+    question_ids: list[str | None] | None = Field(
+        default=None,
+        description="Server-assigned stable question bank ID when sourced from curated_bank, else None.",
     )
 
 

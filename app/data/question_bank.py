@@ -6,7 +6,7 @@ six distinct engineering competencies (90 unique questions total: 18 per role).
 
 import random
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from app.constants import DIFFICULTY_LEVELS, INTERVIEW_ROLES
@@ -1152,6 +1152,7 @@ def select_questions_from_bank(
     skills: Sequence[str] | None = None,
     *,
     count: int = 5,
+    competency_difficulties: Mapping[str, str] | None = None,
     exclude_questions: Sequence[str] | None = None,
     exclude_question_ids: Sequence[str] | None = None,
     rng: random.Random | None = None,
@@ -1161,19 +1162,31 @@ def select_questions_from_bank(
     - Filters strictly to the resolved canonical role pool.
     - Excludes recently asked questions (newest-first) by normalized text and ID.
     - Relaxes oldest exclusions first if fewer than ``count`` unseen items remain.
-    - Prefers the requested difficulty, then adjacent difficulties.
-    - Balances selections across distinct competencies before taking a second item
-      from any competency, then shuffles the final order.
+    - Prefers per-competency difficulty from ``competency_difficulties`` when
+      provided, otherwise falls back to ``difficulty`` and adjacent difficulties.
+    - Balances selections across distinct competencies via round-robin passes,
+      then shuffles the final order.
     """
     if count <= 0:
         return []
 
     target_role = resolve_role(role, skills)
     target_difficulty = resolve_difficulty(difficulty)
-    difficulty_rank = {
+    base_rank = {
         level: idx
         for idx, level in enumerate(_DIFFICULTY_FALLBACK_ORDER[target_difficulty])
     }
+    comp_diff_ranks: dict[str, dict[str, int]] = {}
+    for comp, raw_diff in (competency_difficulties or {}).items():
+        if comp in COMPETENCIES and isinstance(raw_diff, str):
+            resolved = resolve_difficulty(raw_diff)
+            comp_diff_ranks[comp] = {
+                level: idx
+                for idx, level in enumerate(_DIFFICULTY_FALLBACK_ORDER[resolved])
+            }
+
+    def _rank_for(q: BankQuestion) -> int:
+        return comp_diff_ranks.get(q.competency, base_rank).get(q.difficulty, 99)
 
     role_pool = [q for q in QUESTION_BANK if q.role == target_role]
     excluded_texts = _dedupe_normalized_newest_first(exclude_questions)
@@ -1195,48 +1208,46 @@ def select_questions_from_bank(
 
     for comp_items in by_competency.values():
         chooser.shuffle(comp_items)
-        comp_items.sort(key=lambda item: difficulty_rank.get(item.difficulty, 99))
+        comp_items.sort(key=_rank_for)
 
-    competencies = list(by_competency.keys())
-    chooser.shuffle(competencies)
-    # Prefer competencies that still have a question at the exact target difficulty.
-    competencies.sort(
-        key=lambda comp: difficulty_rank.get(by_competency[comp][0].difficulty, 99)
-    )
-
+    # Round-robin across competencies: pick at most one unused question per
+    # competency per pass (preferring competencies that still have a question at
+    # their target adapted difficulty, then adjacent difficulties) before taking an
+    # additional question from any competency.
     selected: list[BankQuestion] = []
     used_ids: set[str] = set()
     used_texts: set[str] = set()
 
-    # Pass 1: pick at most one question per distinct competency for balanced coverage.
-    for comp in competencies:
-        if len(selected) >= count:
-            break
-        for q in by_competency[comp]:
-            norm = normalize_question_text(q.text)
-            if q.id not in used_ids and norm not in used_texts:
-                selected.append(q)
-                used_ids.add(q.id)
-                used_texts.add(norm)
-                break
-
-    # Pass 2: if fewer than count distinct competencies were available, fill from remaining.
-    if len(selected) < count:
-        leftovers = [
-            q
-            for q in candidates
-            if q.id not in used_ids and normalize_question_text(q.text) not in used_texts
-        ]
-        chooser.shuffle(leftovers)
-        leftovers.sort(key=lambda item: difficulty_rank.get(item.difficulty, 99))
-        for q in leftovers:
+    while len(selected) < count:
+        picked_in_pass = False
+        pass_competencies = list(by_competency.keys())
+        chooser.shuffle(pass_competencies)
+        pass_competencies.sort(
+            key=lambda comp: (
+                0 if (not comp_diff_ranks or comp in comp_diff_ranks) else 1,
+                next(
+                    (
+                        _rank_for(q)
+                        for q in by_competency[comp]
+                        if q.id not in used_ids and normalize_question_text(q.text) not in used_texts
+                    ),
+                    999,
+                ),
+            )
+        )
+        for comp in pass_competencies:
             if len(selected) >= count:
                 break
-            norm = normalize_question_text(q.text)
-            if q.id not in used_ids and norm not in used_texts:
-                selected.append(q)
-                used_ids.add(q.id)
-                used_texts.add(norm)
+            for q in by_competency[comp]:
+                norm = normalize_question_text(q.text)
+                if q.id not in used_ids and norm not in used_texts:
+                    selected.append(q)
+                    used_ids.add(q.id)
+                    used_texts.add(norm)
+                    picked_in_pass = True
+                    break
+        if not picked_in_pass:
+            break
 
     chooser.shuffle(selected)
     return selected

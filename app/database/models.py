@@ -33,6 +33,7 @@ class Interview(Base):
     overall_score = Column(Float, nullable=False)
     recommendation_status = Column(String(50), nullable=False)
     question_count = Column(Integer, default=0, nullable=False)
+    requested_question_count = Column(Integer, nullable=True)
 
     # Competency average snapshots for immediate analytics queries
     avg_technical = Column(Float, default=0.0, nullable=False)
@@ -70,6 +71,17 @@ class QuestionEvaluation(Base):
 
     # AI Summary
     summary = Column(Text, nullable=False)
+
+    # Optional Q2 adaptive-engine & provenance metadata (NULL for legacy rows).
+    # Note: `competency` stores the question domain from app.data.question_bank.COMPETENCIES,
+    # distinct from the 5 numeric evaluation scoring dimensions above.
+    question_source = Column(String(40), nullable=True)
+    question_category = Column(String(40), nullable=True)
+    question_id = Column(String(64), nullable=True)
+    competency = Column(String(40), nullable=True)
+    difficulty = Column(String(20), nullable=True)
+    evaluation_source = Column(String(40), nullable=True)
+    evaluation_status = Column(String(40), nullable=True)
 
     # Relationships
     interview = relationship("Interview", back_populates="questions")

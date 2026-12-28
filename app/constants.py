@@ -19,6 +19,10 @@ DIFFICULTY_LEVELS = [
 # Timer options (in minutes)
 TIMER_OPTIONS = [1, 2, 5, 10]
 
+# Configurable interview length options
+INTERVIEW_LENGTH_OPTIONS = [5, 10, 15]
+DEFAULT_INTERVIEW_LENGTH = 10
+
 # Canonical 5 scoring dimensions (equal weight)
 SCORING_DIMENSIONS = [
     "technical_score",
